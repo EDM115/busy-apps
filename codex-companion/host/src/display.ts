@@ -1,0 +1,272 @@
+import { motionFor, motionX } from './motion.ts'
+import { defaultPreferences, pageMenu, type Preferences } from './preferences.ts'
+import { chatStatus, type Chat, type ChatStatus } from './sessions.ts'
+import type { QuotaSample, QuotaWindow } from './usage.ts'
+
+export const pages = ['Overview', 'Usage', 'Context', 'Chats', 'Settings'] as const
+export type Page = typeof pages[number]
+type Screen = 'front' | 'back'
+type TextStyle = 'tiny' | 'small' | 'normal' | 'bold'
+type BaseElement = { id: string, display: Screen, x: number, y: number, align: 'top_left' | 'top_right', z_index: number, timeout: number }
+export type Element = BaseElement & ({ type: 'text', text: string, color: string, font: TextStyle, width: number, scroll_rate?: number, scroll_start_delay?: number, scroll_repeat_delay?: number } | { type: 'rectangle', width: number, height: number, fill: 'solid', fill_colors: string[], border_width: number } | { type: 'animation', path: string, loop: boolean, section?: string, await_previous_end?: boolean } | { type: 'xpmbitmap', data: string })
+
+const white = '#FFFFFFFF'
+const gray = '#A0A0A0FF'
+const dim = '#343434FF'
+const black = '#000000FF'
+const accent = '#8FADFFFF'
+export const statusColors: Record<ChatStatus, string> = {
+  Idle: gray, Working: accent, Tool: accent, Question: '#FFC261FF', Approval: '#FF6262FF',
+  Ended: '#69DC9FFF', Stopped: '#FFC261FF', Error: '#FF6262FF', Stale: gray,
+}
+// Reapplying a label can restart its firmware marquee, so leave time to scroll before refreshing
+export const redrawInterval = 7000
+const timeout = 10
+const marquee = { scroll_rate: 1320, scroll_start_delay: 750, scroll_repeat_delay: 1000 }
+const compactTokens = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 0 })
+const resetClock = new Intl.DateTimeFormat('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+
+// The animation’s idle frame with a palette that fits the firmware XPM limit
+const stillCodex = `! XPM2
+16 16 26 1
+. c None
+a c #020204
+b c #0E1018
+c c #111526
+d c #2B3062
+e c #44466F
+f c #2C33A5
+g c #3744AB
+h c #4F598F
+i c #5A64AB
+j c #333AD0
+k c #363BFD
+l c #3C44F9
+m c #4756FE
+n c #5971F5
+o c #6A7BF9
+p c #4E5ED7
+q c #6988FC
+r c #7696FC
+s c #728DF8
+t c #7DA4FF
+u c #6F86DC
+v c #9092FB
+w c #AFA6FD
+x c #9CA0F9
+y c #837FC3
+....aeiiea......
+.aabywwwwihhd...
+a..iwxwwwwwwwiaa
+.bhvxxwwwxxxvve.
+cuvvxxxxxxvvvop.
+irruevvvvvvvoop.
+orrs.evsrssqoopb
+nrrviaurrssqqoog
+hsqri.utttttrqqp
+bpooadrqihhhsrqn
+.gnpdnonccccussg
+.jmmmmmnnooqqqnc
+.dlkkllmmmmmnic.
+aajlkkkklllmg..a
+..adjjjkkkllcaa.
+......bfjjfb.a..`
+
+function ascii(value: string) {
+  return value.normalize('NFKD').replace(/\p{Mark}/gu, '').replace(/[^\x20-\x7e]/g, '?').trim() || '-'
+}
+
+function text(id: string, display: Screen, x: number, y: number, value: string, width: number, font: TextStyle = 'small', color = white, align: BaseElement['align'] = 'top_left'): Extract<Element, { type: 'text' }> {
+  return { id, display, x, y, type: 'text', text: ascii(value), width, font, align, color, z_index: 3, timeout }
+}
+
+function rect(id: string, display: Screen, x: number, y: number, width: number, height: number, color: string, z_index = 2): Element {
+  return { id, display, x, y, type: 'rectangle', width, height, align: 'top_left', fill: 'solid', fill_colors: [color], border_width: 0, z_index, timeout }
+}
+
+function meter(elements: Element[], id: string, display: Screen, x: number, y: number, width: number, value: number, shows: 'remaining' | 'used' = 'remaining', verticalHeight?: number) {
+  elements.push(rect(`${id}.track`, display, x, y, width, verticalHeight ?? 2, dim))
+  const fill = Math.round((verticalHeight ?? width) * Math.max(0, Math.min(100, value)) / 100)
+  if (!fill) return
+  const headroom = shows === 'used' ? 100 - value : value
+  const color = headroom <= 10 ? '#FF6262FF' : headroom <= 30 ? '#FFC261FF' : '#69DC9FFF'
+  const fillColor = display === 'front' ? color : white
+  if (verticalHeight) elements.push(rect(`${id}.value`, display, x, y + verticalHeight - fill, width, fill, fillColor, 3))
+  else elements.push(rect(`${id}.value`, display, x, y, fill, 2, fillColor, 3))
+}
+
+function age(at: number, now: number): string {
+  if (!at) return 'Waiting for an event'
+  const minutes = Math.max(0, Math.floor((now - at) / 60_000))
+  return minutes < 1 ? 'Just now' : minutes < 60 ? `${minutes}m ago` : `${Math.floor(minutes / 60)}h ago`
+}
+
+function resetTime(row: QuotaWindow): string | undefined {
+  if (row.resetsAt) return resetClock.format(row.resetsAt * 1000)
+}
+
+function resetCountdown(row: QuotaWindow, now: number): string | undefined {
+  if (!row.resetsAt) return
+  const minutes = Math.ceil((row.resetsAt * 1000 - now) / 60_000)
+  if (minutes <= 0) return 'Reset due'
+  const hours = Math.floor(minutes / 60)
+  if (hours >= 24) return `In ${Math.floor(hours / 24)}d ${hours % 24}h`
+  return hours ? `In ${hours}h ${minutes % 60}m` : `In ${minutes}m`
+}
+
+function quotaLabel(row: QuotaWindow) {
+  return row.label.replace(/\b5 hour$/, '5h')
+}
+
+function contextUse(chat: Chat | undefined) {
+  if (chat?.context) return Math.round(100 * Math.min(1, chat.context.used / chat.context.capacity))
+}
+
+export type Dashboard = {
+  page: Page
+  focus?: boolean
+  selected?: Chat
+  chats: readonly Chat[]
+  quota?: QuotaSample
+  quotaOffset: number
+  logo?: { path: string, width: number, height: number, still: boolean }
+  motion?: string
+  preferences?: Preferences
+  menuIndex?: number
+  testCue?: string
+  controlsOnline?: boolean
+  now: number
+}
+
+export function render(view: Dashboard): Element[] {
+  const { page, selected: chat, quota, now } = view
+  const preferences = view.preferences ?? defaultPreferences
+  const status = chat ? chatStatus(chat, now) : 'Idle'
+  const used = contextUse(chat)
+  const windows = quota?.rows ?? []
+  const selectedWindow = windows[view.quotaOffset] ?? windows[0]
+  const elements = [rect('front.bg', 'front', 0, 0, 72, 16, black, 0), rect('back.bg', 'back', 0, 0, 160, 80, black, 0)]
+  function label(...args: Parameters<typeof text>) {
+    elements.push({ ...text(...args), ...(preferences.scroll ? marquee : {}) })
+  }
+  const active = status === 'Working' || status === 'Tool'
+  const respond = status === 'Approval' || status === 'Question'
+  const motion = preferences.motion && view.motion && motionFor(status, chat?.tier)
+  if (motion && view.motion) {
+    elements.push({ id: 'front.motion', display: 'front', x: motionX, y: 0, align: 'top_left', type: 'animation', path: view.motion, section: motion, loop: true, timeout, z_index: 1 })
+  }
+  const logo = view.logo
+  if (logo && (active || logo.still)) {
+    elements.push({
+      // The firmware pauses a completed section's player, so resuming needs a fresh widget
+      id: active ? 'front.logo' : 'front.logo.idle', display: 'front', x: Math.floor((16 - logo.width) / 2), y: Math.floor((16 - logo.height) / 2),
+      type: 'animation', path: logo.path, loop: active, section: active ? undefined : 'idle', await_previous_end: active,
+      align: 'top_left', z_index: 3, timeout,
+    })
+  } else {
+    elements.push({ id: 'front.logo.still', display: 'front', x: 0, y: 0, align: 'top_left', type: 'xpmbitmap', data: stillCodex, timeout, z_index: 3 })
+  }
+  function front(title: string, detail: string, value?: string, color = white, width = 53) {
+    label('front.title', 'front', 18, 1, title, value ? 32 : width, 'small', color)
+    if (value) label('front.value', 'front', 71, 1, value, 20, page === 'Settings' ? 'tiny' : 'small', white, 'top_right')
+    label('front.detail', 'front', 18, 8, detail, width, 'tiny')
+  }
+
+  const menuOpen = view.menuIndex !== undefined
+  label('back.title', 'back', 4, 3, menuOpen ? `${page} menu` : page === 'Overview' ? 'Codex' : page, 110, 'bold')
+  elements.push(rect('back.rule', 'back', 4, 17, 142, 1, dim))
+  function line(index: number, value: string, color = white) {
+    label(`back.line.${index}`, 'back', 4, 22 + index * 10, value, 142, 'small', color)
+  }
+  if (view.menuIndex !== undefined) {
+    const items = pageMenu(page, preferences, view.testCue)
+    const index = Math.min(view.menuIndex, items.length - 1)
+    const selected = items[index]
+    const start = Math.floor(index / 4) * 4
+    front(selected.label, selected.value ?? 'OK: select')
+    items.slice(start, start + 4).forEach(({ label: name, value }, row) => {
+      const active = row + start === index
+      line(row, `${active ? '> ' : ''}${name}${value ? ` / ${value}` : ''}`, active ? white : gray)
+    })
+    line(4, 'OK: select / Back: exit', gray)
+    return elements
+  }
+  switch (page) {
+    case 'Overview': {
+      const model = [chat?.model, chat?.effort].filter(Boolean).join(' / ')
+      const tool = chat?.step?.split('__').at(-1)?.replace(/[_-]+/g, ' ')
+      const usage = windows.slice(0, 2).map(row => `${quotaLabel(row)} ${Math.floor(row.remaining)}%`)
+      if (windows.length < 2 && used !== undefined) usage.push(`Ctx ${used}%`)
+      const activity = active ? tool || model || 'Turn in progress' : chat ? age(chat.activityAt, now) : 'No local chats'
+      const detail = respond ? 'Open Codex' : preferences.overview === 'Model' ? model || 'No model' : preferences.overview === 'Usage' ? usage.join(' / ') || 'No quota yet' : activity
+      front(status, detail, undefined, statusColors[status], usage.length ? 42 : 53)
+      if (windows[0]) meter(elements, 'front.first', 'front', 62, 1, 3, windows[0].remaining, 'remaining', 14)
+      if (windows[1]) meter(elements, 'front.second', 'front', 67, 1, 3, windows[1].remaining, 'remaining', 14)
+      else if (used !== undefined) meter(elements, 'front.second', 'front', 67, 1, 3, used, 'used', 14)
+      line(0, chat ? chat.project : 'No local chats yet')
+      if (chat) {
+        line(1, chat.step && status !== 'Stale' ? `${status} / ${chat.step}` : status)
+        if (chat.model) line(2, [chat.model, chat.effort].filter(Boolean).join(' / '), gray)
+        line(3, `Activity ${age(chat.activityAt, now).toLowerCase()}`, gray)
+      }
+      if (respond) line(4, 'Respond in Codex', gray)
+      else line(4, view.controlsOnline === false ? 'Reconnecting controls' : 'Wheel: pages', gray)
+      break
+    }
+    case 'Usage': {
+      if (!selectedWindow) {
+        front(page, 'No quota yet')
+        line(0, 'Waiting for Codex quota')
+        line(2, 'Start: quota menu', gray)
+        break
+      }
+      const reset = (preferences.reset === 'Time left' ? resetCountdown(selectedWindow, now) : resetTime(selectedWindow)) ?? 'No reset time'
+      front(quotaLabel(selectedWindow), view.focus ? `> ${reset}` : reset, `${Math.floor(selectedWindow.remaining)}%`)
+      meter(elements, 'front.meter', 'front', 18, 14, 52, selectedWindow.remaining)
+      const start = Math.floor(Math.max(0, windows.indexOf(selectedWindow)) / 2) * 2
+      windows.slice(start, start + 2).forEach((row, index) => {
+        const y = 22 + index * 24
+        label(`quota.${index}.label`, 'back', 4, y, row.label, 110)
+        label(`quota.${index}.percent`, 'back', 146, y, `${Math.floor(row.remaining)}%`, 30, 'small', white, 'top_right')
+        meter(elements, `quota.${index}`, 'back', 4, y + 9, 142, row.remaining)
+        const time = resetTime(row)
+        label(`quota.${index}.reset`, 'back', 4, y + 13, time ? `Reset ${time}` : 'Reset time unavailable', 142, 'tiny', gray)
+      })
+      const stale = now - (quota?.at ?? 0) > 5 * 60_000
+      label('back.footer', 'back', 4, 71, stale ? `Last seen ${age(quota?.at ?? 0, now)}` : windows.length > 1 ? view.focus ? 'Wheel: quota / OK: done' : 'OK: choose quota' : 'Start: quota menu', 142, 'tiny', gray)
+      break
+    }
+    case 'Context':
+      line(0, chat?.project ?? 'Select a chat')
+      if (used === undefined || !chat?.context) {
+        front(page, 'No sample yet')
+        line(1, 'No context sample yet', gray)
+      } else {
+        const format = preferences.counts === 'Exact' ? (value: number) => value.toLocaleString('en-US') : compactTokens.format
+        front(page, `${format(chat.context.used)} / ${format(chat.context.capacity)}`, `${used}%`)
+        meter(elements, 'front.meter', 'front', 18, 14, 52, used, 'used')
+        line(1, `${used}% used  /  ${chat.context.used.toLocaleString('en-US')} of ${chat.context.capacity.toLocaleString('en-US')}`)
+        meter(elements, 'back.context', 'back', 4, 44, 142, used, 'used')
+        line(3, `Last sample ${age(chat.context.at, now).toLowerCase()}`, gray)
+      }
+      break
+    case 'Chats': {
+      const index = view.chats.findIndex(item => item.id === chat?.id)
+      front(page, chat ? `${view.focus ? '> ' : ''}${chat.project}` : 'No local chats', index >= 0 ? `${index + 1}/${view.chats.length}` : undefined)
+      const start = Math.floor(Math.max(0, index) / 4) * 4
+      view.chats.slice(start, start + 4).forEach((item, row) => line(row, `${item.id === chat?.id ? '>' : ' '} ${item.project} / ${chatStatus(item, now)}`, item.id === chat?.id ? white : gray))
+      if (!view.chats.length) line(0, 'No local chats yet')
+      line(4, view.focus ? 'Wheel: choose / OK: done' : 'OK: choose chat', gray)
+      break
+    }
+    case 'Settings':
+      front(page, chat?.model ?? 'No model', chat?.effort)
+      line(0, chat?.model ?? 'Model unavailable')
+      line(1, `Effort ${chat?.effort ?? '-'}  Tier ${chat?.tier ?? '-'}`, gray)
+      line(2, `Approval ${chat?.approval ?? '-'}  ${chat?.reviewer ?? '-'}`, gray)
+      line(3, `Permissions ${chat?.permissions ?? '-'}`, gray)
+      line(4, `Mode ${chat?.mode ?? '-'}`, gray)
+      break
+  }
+  return elements
+}

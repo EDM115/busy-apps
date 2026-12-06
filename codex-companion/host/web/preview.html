@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>BUSY Bar Preview</title>
+  <style>
+    :root { color-scheme: dark; font-family: system-ui, sans-serif; background: #101117; color: #eeeff7; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { max-width: 76rem; margin-inline: auto; padding: clamp(1.25rem, 5vw, 4rem); }
+    header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .75rem 1.5rem; margin-bottom: 2rem; }
+    h1 { margin: 0; font-size: clamp(1.5rem, 4vw, 2.25rem); letter-spacing: -.035em; }
+    #status { margin: 0; color: #adb2c6; font-size: .9rem; }
+    #status::before { content: ''; display: inline-block; inline-size: .5rem; block-size: .5rem; border-radius: 50%; background: #e0b166; margin-inline-end: .6rem; }
+    #status[data-live]::before { background: #78ddb3; }
+    .screens { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: clamp(.85rem, 3vw, 1.5rem); align-items: start; }
+    figure { min-width: 0; margin: 0; padding: clamp(.75rem, 2vw, 1.25rem); background: #191b25; border: 1px solid #2e3140; border-radius: 1rem; }
+    figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .4rem; margin-bottom: .85rem; font-weight: 650; }
+    figcaption span { font-size: .85rem; color: #adb2c6; font-weight: 400; }
+    canvas { display: block; inline-size: 100%; block-size: auto; background: #000; border: 1px solid #292b36; border-radius: .35rem; image-rendering: pixelated; }
+    @media (max-width: 44rem) { .screens { grid-template-columns: minmax(0, 1fr); } }
+  </style>
+  <script type="module" src="/preview.js"></script>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>BUSY Bar Preview</h1>
+      <p id="status" role="status">Connecting to the Bar</p>
+    </header>
+    <div class="screens">
+      <figure>
+        <figcaption>Front <span>72 × 16 · Color</span></figcaption>
+        <canvas id="front" width="72" height="16" role="img" aria-label="Live BUSY Bar front display"></canvas>
+      </figure>
+      <figure>
+        <figcaption>Back <span>160 × 80 · Grayscale</span></figcaption>
+        <canvas id="back" width="160" height="80" role="img" aria-label="Live BUSY Bar rear display"></canvas>
+      </figure>
+    </div>
+  </main>
+</body>
+</html>
