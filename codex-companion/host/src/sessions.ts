@@ -1,5 +1,7 @@
 import { readdir, stat, open } from 'node:fs/promises'
 import { basename, join } from 'node:path'
+import { codeModeLabel } from './code-mode.ts'
+import { toolLabel } from './tool-activity.ts'
 import { normalizeQuota, number, object, string, type QuotaSample } from './usage.ts'
 
 const MAX_SESSIONS = 24
@@ -153,7 +155,10 @@ function consume(session: Session, event: Record<string, unknown>) {
     const name = string(payload.name)
     if (id && name && (payload.type === 'function_call' || payload.type === 'custom_tool_call')) {
       const question = /(?:^|[._])request_user_input(?:_async)?$/.test(name)
-      session.tools.set(id, { status: question ? 'Question' : 'Tool', name: name.replace(/^(functions\.|mcp__)/, '') })
+      const label = toolLabel(name, string(payload.namespace))
+      const codeMode = label === 'Code Mode' && (name === 'exec' || name === 'functions.exec')
+      const source = codeMode ? string(payload.input) ?? string(parse(string(payload.arguments) ?? '').code) : undefined
+      session.tools.set(id, { status: question ? 'Question' : 'Tool', name: codeModeLabel(source) ?? label })
       if (session.tools.size > 64) session.tools.delete(session.tools.keys().next().value!)
       updateTools(session)
     } else if (id && (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') && session.tools.delete(id)) {

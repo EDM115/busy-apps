@@ -6,6 +6,50 @@ for (const name of ['front', 'back']) {
   panels.set(name, { context, image: context.createImageData(canvas.width, canvas.height) })
 }
 
+const frontPixels = panels.get('front').context.canvas
+const frontLEDs = document.getElementById('front-leds')
+const ledContext = frontLEDs.getContext('2d')
+const ledMask = document.createElement('canvas')
+ledMask.width = frontLEDs.width
+ledMask.height = frontLEDs.height
+const maskContext = ledMask.getContext('2d')
+const pitch = frontLEDs.width / frontPixels.width
+const cell = document.createElement('canvas')
+cell.width = cell.height = pitch
+const cellContext = cell.getContext('2d')
+const half = pitch / 2
+const glow = cellContext.createRadialGradient(half, half, 1, half, half, pitch * .66)
+glow.addColorStop(0, '#fff8')
+glow.addColorStop(.65, '#fff3')
+glow.addColorStop(1, '#fff0')
+cellContext.fillStyle = glow
+cellContext.fillRect(0, 0, pitch, pitch)
+cellContext.fillStyle = '#fffd'
+cellContext.beginPath()
+cellContext.roundRect(1.25, 1.25, pitch - 2.5, pitch - 2.5, 1.6)
+cellContext.fill()
+for (let y = 0; y < ledMask.height; y += pitch) {
+  for (let x = 0; x < ledMask.width; x += pitch) maskContext.drawImage(cell, x, y)
+}
+
+function paintLEDs() {
+  ledContext.imageSmoothingEnabled = false
+  ledContext.globalCompositeOperation = 'copy'
+  ledContext.drawImage(frontPixels, 0, 0, frontLEDs.width, frontLEDs.height)
+  ledContext.globalCompositeOperation = 'destination-in'
+  ledContext.drawImage(ledMask, 0, 0)
+}
+
+const viewPicker = document.getElementById('front-view')
+function updateFrontView() {
+  const ledView = viewPicker.querySelector(':checked')?.value === 'leds'
+  frontPixels.hidden = ledView
+  frontLEDs.hidden = !ledView
+  if (ledView) paintLEDs()
+}
+viewPicker.addEventListener('change', updateFrontView)
+updateFrontView()
+
 const pending = new Map()
 const frameInterval = 1000 / 60
 let nextPaint = 0
@@ -43,6 +87,7 @@ function paint(timestamp) {
       pixels[j + 3] = 255
     }
     context.putImageData(image, 0, 0)
+    if (screen === 'front' && !frontLEDs.hidden) paintLEDs()
   }
   pending.clear()
 }

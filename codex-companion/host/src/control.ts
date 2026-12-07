@@ -12,11 +12,11 @@ export type Intent =
 
 type Choice = { label: string, next: () => ControlStep, detail?: string }
 export type ControlStep =
-  | { kind: 'choose', title: string, scope: string, detail?: string, choices: readonly Choice[], index: number }
+  | { kind: 'choose', title: string, scope: string, detail?: string, prompt?: string, choices: readonly Choice[], index: number }
   | { kind: 'review', title: string, scope: string, lines: readonly string[], page: number, intent: Intent }
   | { kind: 'notice', title: string, scope: string, detail: string }
 
-export type ControlPanel = { title: string, front: string, lines: readonly string[], footer: string }
+export type ControlPanel = { title: string, frontTitle?: string, front: string, lines: readonly string[], footer: string, holdProgress?: number }
 
 const titles: Record<Setting, string> = { model: 'Model', effort: 'Thinking level', serviceTier: 'Speed tier' }
 const reviewPageSize = 3
@@ -55,7 +55,7 @@ export function approvalChoices(request: CodexRequest) {
     const lines = [...action, ...reason]
     if (decisions.includes('decline')) choices.push({ label: 'Deny', result: { decision: 'decline' }, lines })
     if (decisions.includes('cancel')) choices.push({ label: 'Cancel turn', result: { decision: 'cancel' }, lines: ['Cancels the current turn', ...lines] })
-    if (decisions.includes('accept') && action.length && canReviewReason && !extra && (params.kind == null || params.kind === 'command')) {
+    if (decisions.includes('accept') && action.length && canReviewReason && !extra && (params.kind == null || params.kind === 'command' || params.kind === 'humanCommand')) {
       choices.push({ label: 'Allow once', result: { decision: 'accept' }, lines })
     }
   } else if (request.method === 'item/fileChange/requestApproval') {
@@ -101,8 +101,8 @@ function review(title: string, scope: string, lines: string[], intent: Intent): 
   return { kind: 'review', title, scope, lines, intent, page: 0 }
 }
 
-function choose(title: string, scope: string, choices: Choice[], detail?: string): ControlStep {
-  return choices.length ? { kind: 'choose', title, scope, detail, choices, index: 0 } : notice(title, scope, detail ?? 'Open Codex')
+function choose(title: string, scope: string, choices: Choice[], context: { detail?: string, prompt?: string } = {}): ControlStep {
+  return choices.length ? { kind: 'choose', title, scope, choices, index: 0, ...context } : notice(title, scope, context.detail ?? 'Open Codex')
 }
 
 export function notice(title: string, scope: string, detail: string): ControlStep {
@@ -121,10 +121,10 @@ function openQuestion(request: CodexRequest, scope: string, questions: Question[
   }
   return choose(`Question ${index + 1}/${questions.length}`, scope, question.options.map(option => ({
     label: option.label, detail: option.description, next: () => openQuestion(request, scope, questions, [...selected, option]),
-  })), question.prompt)
+  })), { prompt: question.prompt })
 }
 
-export function requestSteps(live: LiveChat, scope: string, now: number): ControlStep {
+export function requestSteps(live: Pick<LiveChat, 'requests'>, scope: string, now: number): ControlStep {
   const choices: Choice[] = live.requests.filter(request => request.expiresAt > now).map(request => {
     const item = string(request.params.itemId)
     const identity = item ? `Request ${item.slice(-10)}` : `Request ${String(request.id).slice(-10)}`
@@ -137,9 +137,9 @@ export function requestSteps(live: LiveChat, scope: string, now: number): Contro
     return { label, detail: identity, next: () => choose(label, scope, [
       ...decisionChoices.map(choice => ({ label: choice.label, next: () => review(choice.label, scope, [identity, ...choice.lines], { kind: 'reply', request, result: choice.result }) })),
       { label: 'Open Codex', next: () => notice(label, scope, 'Review in Codex') },
-    ], identity) }
+    ], { detail: identity }) }
   })
-  return choices.length === 1 ? choices[0].next() : choose('Requests', scope, choices, 'No live requests')
+  return choices.length === 1 ? choices[0].next() : choose('Requests', scope, choices, { detail: 'No live requests' })
 }
 
 export function settingsSteps(field: Setting, live: LiveChat, scope: string): ControlStep {
@@ -167,7 +167,7 @@ export function settingsSteps(field: Setting, live: LiveChat, scope: string): Co
     }
     return review(title, scope, lines, { kind: 'update', id, expected: settings, patch })
   } }))
-  return choose(title, scope, field === 'model' || current ? choices : [], 'No alternatives available')
+  return choose(title, scope, field === 'model' || current ? choices : [], { detail: 'No alternatives available' })
 }
 
 export function interruptSteps(live: LiveChat, scope: string): ControlStep {
@@ -193,16 +193,24 @@ export function advanceControl(step: ControlStep): ControlStep {
   return step
 }
 
-export function panelFor(step: ControlStep): ControlPanel {
+export function panelFor(step: ControlStep, hold?: number | 'expired'): ControlPanel {
   if (step.kind === 'choose') {
     const choice = step.choices[step.index]
-    return { title: step.title, front: choice.label, lines: [step.scope, step.detail ?? '', `> ${choice.label}`, choice.detail ?? ''], footer: 'Start: select / Back: exit' }
+    const position = step.choices.length > 1 ? `${step.index + 1}/${step.choices.length}` : undefined
+    const frontTitle = step.prompt ?? (position ? `${step.title} ${position}` : undefined)
+    const footer = position ? `Wheel ${position} / Start: select` : 'Start: select / Back: exit'
+    return { title: step.title, frontTitle, front: choice.label, lines: [step.scope, step.prompt ?? step.detail ?? '', `> ${choice.label}`, choice.detail ?? ''], footer }
   }
   if (step.kind === 'review') {
     const final = canSubmit(step)
     const index = step.page * reviewPageSize
     const count = Math.max(1, Math.ceil(step.lines.length / reviewPageSize))
-    return { title: step.title, front: final ? 'Hold START' : `Review ${step.page + 1}/${count}`, lines: [step.scope, ...step.lines.slice(index, index + reviewPageSize)], footer: final ? 'Hold START / Back: cancel' : 'Wheel or Start: next page' }
+    const panel = { title: step.title, lines: [step.scope, ...step.lines.slice(index, index + reviewPageSize)] }
+    if (!final) return { ...panel, frontTitle: `Review ${step.page + 1}/${count}`, front: 'Wheel: next', footer: 'Wheel or Start: next page' }
+    if (hold === 'expired') return { ...panel, front: 'Hold again', footer: 'Release, then hold again' }
+    if (hold === 1) return { ...panel, front: 'Release', footer: 'Release START to send', holdProgress: hold }
+    if (hold !== undefined) return { ...panel, front: 'Holding...', footer: 'Keep holding START', holdProgress: hold }
+    return { ...panel, front: 'Hold START', footer: 'Hold START / Back: cancel' }
   }
   return { title: step.title, front: step.detail, lines: [step.scope, step.detail], footer: 'Back: exit' }
 }

@@ -1,7 +1,7 @@
 import type { LiveSettings } from './app-server.ts'
 import type { ControlPanel } from './control.ts'
 import { motionFor, motionX } from './motion.ts'
-import { defaultPreferences, pageMenu, type Preferences } from './preferences.ts'
+import { defaultPreferences, pageMenu, type ControlMode, type Preferences } from './preferences.ts'
 import { chatStatus, type Chat, type ChatStatus } from './sessions.ts'
 import type { QuotaSample, QuotaWindow } from './usage.ts'
 
@@ -9,6 +9,9 @@ export const pages = ['Overview', 'Usage', 'Context', 'Chats', 'Agents', 'Settin
 export type Page = typeof pages[number]
 type Screen = 'front' | 'back'
 type TextStyle = 'tiny' | 'small' | 'normal' | 'bold'
+type MeterReading = 'remaining' | 'used'
+export type MeterAppearance = { value: number, color: string }
+type AnimateMeter = (id: string, identity: string, target: MeterAppearance | undefined, emptyColor: string) => MeterAppearance | undefined
 type BaseElement = { id: string, display: Screen, x: number, y: number, align: 'top_left' | 'top_right', z_index: number, timeout: number }
 export type Element = BaseElement & ({ type: 'text', text: string, color: string, font: TextStyle, width: number, scroll_rate?: number, scroll_start_delay?: number, scroll_repeat_delay?: number } | { type: 'rectangle', width: number, height: number, fill: 'solid', fill_colors: string[], border_width: number } | { type: 'animation', path: string, loop: boolean, section?: string, await_previous_end?: boolean } | { type: 'xpmbitmap', data: string })
 
@@ -21,10 +24,9 @@ export const statusColors: Record<ChatStatus, string> = {
   Idle: gray, Working: accent, Tool: accent, Question: '#FFC261FF', Approval: '#FF6262FF',
   Ended: '#69DC9FFF', Stopped: '#FFC261FF', Error: '#FF6262FF', Stale: gray,
 }
-// Reapplying a label can restart its firmware marquee, so leave time to scroll before refreshing
-export const redrawInterval = 7000
 const timeout = 10
-const marquee = { scroll_rate: 1320, scroll_start_delay: 750, scroll_repeat_delay: 1000 }
+const animationTimeout = 60
+const marquee = { scroll_rate: 1080, scroll_start_delay: 750, scroll_repeat_delay: 1000 }
 const compactTokens = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 0 })
 const resetClock = new Intl.DateTimeFormat('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 
@@ -74,27 +76,29 @@ aajlkkkklllmg..a
 ..adjjjkkkllcaa.
 ......bfjjfb.a..`
 
-function ascii(value: string) {
-  return value.normalize('NFKD').replace(/\p{Mark}/gu, '').replace(/[^\x20-\x7e]/g, '?').trim() || '-'
+function displayText(value: string) {
+  return value.normalize('NFKD').replace(/\p{Mark}/gu, '').replace(/[^\x20-\x7e·]/g, '?').trim() || '-'
 }
 
 function text(id: string, display: Screen, x: number, y: number, value: string, width: number, font: TextStyle = 'small', color = white, align: BaseElement['align'] = 'top_left'): Extract<Element, { type: 'text' }> {
-  return { id, display, x, y, type: 'text', text: ascii(value), width, font, align, color, z_index: 3, timeout }
+  return { id, display, x, y, type: 'text', text: displayText(value), width, font, align, color, z_index: 3, timeout }
 }
 
 function rect(id: string, display: Screen, x: number, y: number, width: number, height: number, color: string, z_index = 2): Element {
   return { id, display, x, y, type: 'rectangle', width, height, align: 'top_left', fill: 'solid', fill_colors: [color], border_width: 0, z_index, timeout }
 }
 
-function meter(elements: Element[], id: string, display: Screen, x: number, y: number, width: number, value: number, shows: 'remaining' | 'used' = 'remaining', verticalHeight?: number) {
+function meterColor(value: number, reading: MeterReading) {
+  const headroom = reading === 'used' ? 100 - value : value
+  return headroom <= 10 ? '#FF6262FF' : headroom <= 30 ? '#FFC261FF' : '#69DC9FFF'
+}
+
+function meter(elements: Element[], id: string, display: Screen, x: number, y: number, width: number, value: number, verticalHeight?: number, color = white) {
   elements.push(rect(`${id}.track`, display, x, y, width, verticalHeight ?? 2, dim))
   const fill = Math.round((verticalHeight ?? width) * Math.max(0, Math.min(100, value)) / 100)
   if (!fill) return
-  const headroom = shows === 'used' ? 100 - value : value
-  const color = headroom <= 10 ? '#FF6262FF' : headroom <= 30 ? '#FFC261FF' : '#69DC9FFF'
-  const fillColor = display === 'front' ? color : white
-  if (verticalHeight) elements.push(rect(`${id}.value`, display, x, y + verticalHeight - fill, width, fill, fillColor, 3))
-  else elements.push(rect(`${id}.value`, display, x, y, fill, 2, fillColor, 3))
+  if (verticalHeight) elements.push(rect(`${id}.value`, display, x, y + verticalHeight - fill, width, fill, color, 3))
+  else elements.push(rect(`${id}.value`, display, x, y, fill, 2, color, 3))
 }
 
 function age(at: number, now: number): string {
@@ -154,30 +158,36 @@ export type Dashboard = {
   agentIndex?: number
   testCue?: string
   controlsOnline?: boolean
-  controlConfigured?: boolean
+  controlMode?: ControlMode
   control?: ControlPanel
   liveSettings?: LiveSettings
   liveRequests?: number
   liveAttention?: 'Approval' | 'Question'
+  liveTool?: string
   now: number
 }
 
-export function render(view: Dashboard): Element[] {
+export function render(view: Dashboard, animateMeter?: AnimateMeter): Element[] {
   const { page, selected: chat, quota, now } = view
   const preferences = view.preferences ?? defaultPreferences
-  const status = view.liveAttention ?? (chat ? chatStatus(chat, now) : 'Idle')
+  const observed = chat ? chatStatus(chat, now) : 'Idle'
+  const status = view.liveAttention ?? (view.liveTool && !needsAttention(observed) ? 'Tool' : observed)
   const used = contextUse(chat)
   const windows = quota?.rows ?? []
   const selectedWindow = windows[view.quotaOffset] ?? windows[0]
   const elements = [rect('front.bg', 'front', 0, 0, 72, 16, black, 0), rect('back.bg', 'back', 0, 0, 160, 80, black, 0)]
+  const respond = needsAttention(status)
+  const normalPage = !view.control && view.menuIndex === undefined && !respond
+  // Firmware restarts marquees and players when their elements are resent
   function label(...args: Parameters<typeof text>) {
-    elements.push({ ...text(...args), ...(preferences.scroll ? marquee : {}) })
+    const element = text(...args)
+    elements.push(preferences.scroll ? { ...element, ...marquee, timeout: normalPage ? animationTimeout : timeout } : element)
   }
   const active = isRunning(status)
-  const respond = needsAttention(status)
+  const animatedTimeout = normalPage ? animationTimeout : timeout
   const motion = !view.control && preferences.motion && view.motion && motionFor(status, chat?.tier)
   if (motion && view.motion) {
-    elements.push({ id: 'front.motion', display: 'front', x: motionX, y: 0, align: 'top_left', type: 'animation', path: view.motion, section: motion, loop: true, timeout, z_index: 1 })
+    elements.push({ id: 'front.motion', display: 'front', x: motionX, y: 0, align: 'top_left', type: 'animation', path: view.motion, section: motion, loop: true, timeout: animatedTimeout, z_index: 1 })
   }
   const logo = view.logo
   if (logo && (active || logo.still)) {
@@ -185,15 +195,24 @@ export function render(view: Dashboard): Element[] {
       // The firmware pauses a completed section's player, so resuming needs a fresh widget
       id: active ? 'front.logo' : 'front.logo.idle', display: 'front', x: Math.floor((16 - logo.width) / 2), y: Math.floor((16 - logo.height) / 2),
       type: 'animation', path: logo.path, loop: active, section: active ? undefined : 'idle', await_previous_end: active,
-      align: 'top_left', z_index: 3, timeout,
+      align: 'top_left', z_index: 3, timeout: animatedTimeout,
     })
   } else {
     elements.push({ id: 'front.logo.still', display: 'front', x: 0, y: 0, align: 'top_left', type: 'xpmbitmap', data: stillCodex, timeout, z_index: 3 })
   }
   function front(title: string, detail: string, value?: string, color = white, width = 53) {
-    label('front.title', 'front', 18, 1, title, value ? 32 : width, 'small', color)
-    if (value) label('front.value', 'front', 71, 1, value, 20, page === 'Settings' ? 'tiny' : 'small', white, 'top_right')
-    label('front.detail', 'front', 18, 8, detail, width, 'tiny')
+    const narrow = width < 53
+    const valueWidth = narrow ? 15 : 20
+    label('front.title', 'front', 18, 1, title, value ? Math.min(32, width - valueWidth - 1) : width, 'small', color)
+    if (value) label('front.value', 'front', 18 + width, 1, value, valueWidth, narrow || page === 'Settings' ? 'tiny' : 'small', white, 'top_right')
+    label('front.detail', 'front', 18, 8, detail, width, detail.includes('·') ? 'small' : 'tiny')
+  }
+  function frontMeter(id: string, x: number, identity: string, value: number | undefined, reading: MeterReading = 'remaining'): boolean {
+    const target = value === undefined ? undefined : { value, color: meterColor(value, reading) }
+    const appearance = animateMeter ? animateMeter(id, identity, target, meterColor(0, reading)) : target
+    if (!appearance) return false
+    meter(elements, id, 'front', x, 1, 3, appearance.value, 14, appearance.color)
+    return true
   }
 
   const menuOpen = view.menuIndex !== undefined
@@ -203,13 +222,22 @@ export function render(view: Dashboard): Element[] {
     label(`back.line.${index}`, 'back', 4, 22 + index * 10, value, 142, 'small', color)
   }
   if (view.control) {
-    front(view.control.title, view.control.front)
+    front(view.control.frontTitle ?? view.control.title, view.control.front)
     view.control.lines.slice(0, 4).forEach((value, row) => { if (value) line(row, value) })
     line(4, view.control.footer, gray)
+    if (view.control.holdProgress !== undefined) {
+      const progress = view.control.holdProgress
+      for (const [screen, x, y, width, height] of [['front', 18, 15, 53, 1], ['back', 4, 76, 142, 2]] as const) {
+        elements.push(rect(`${screen}.hold.track`, screen, x, y, width, height, dim))
+        const fill = Math.floor(width * progress)
+        const color = screen === 'back' ? white : progress === 1 ? statusColors.Ended : accent
+        if (fill) elements.push(rect(`${screen}.hold.fill`, screen, x, y, fill, height, color, 3))
+      }
+    }
     return elements
   }
   if (view.menuIndex !== undefined) {
-    const items = pageMenu(page, preferences, view.testCue, view.controlConfigured ?? false)
+    const items = pageMenu(page, preferences, view.testCue, view.controlMode)
     const index = Math.min(view.menuIndex, items.length - 1)
     const selected = items[index]
     const start = Math.floor(index / 4) * 4
@@ -221,7 +249,11 @@ export function render(view: Dashboard): Element[] {
     line(4, 'Start: select / Back: exit', gray)
     return elements
   }
-  const statuses = view.chats.map(item => item.id === chat?.id && view.liveAttention ? view.liveAttention : groupStatus(item, now))
+  const statuses = view.chats.map(item => {
+    const grouped = groupStatus(item, now)
+    if (item.id !== chat?.id) return grouped
+    return view.liveAttention ?? (view.liveTool && !needsAttention(grouped) ? 'Tool' : grouped)
+  })
   const running = statuses.filter(isRunning).length
   const waiting = statuses.filter(needsAttention).length
   if ((page === 'Overview' || page === 'Chats') && (running || waiting)) {
@@ -229,20 +261,20 @@ export function render(view: Dashboard): Element[] {
   }
   switch (page) {
     case 'Overview': {
-      const model = [chat?.model, chat?.effort].filter(Boolean).join(' / ')
-      const tool = chat?.step?.split('__').at(-1)?.replace(/[_-]+/g, ' ')
+      const model = [chat?.model?.replace(/^gpt-/i, ''), chat?.effort].filter(Boolean).join('·')
+      const tool = view.liveTool ?? chat?.step
       const usage = windows.slice(0, 2).map(row => `${quotaLabel(row)} ${Math.floor(row.remaining)}%`)
       if (windows.length < 2 && used !== undefined) usage.push(`Ctx ${used}%`)
       const activity = active ? tool || model || 'Turn in progress' : chat ? age(chat.activityAt, now) : 'No local chats'
       const requestHint = view.liveRequests ? 'Start: requests' : 'Open Codex'
       const detail = respond ? requestHint : preferences.overview === 'Model' ? model || 'No model' : preferences.overview === 'Usage' ? usage.join(' / ') || 'No quota yet' : activity
-      front(status, detail, undefined, statusColors[status], usage.length ? 42 : 53)
-      if (windows[0]) meter(elements, 'front.first', 'front', 62, 1, 3, windows[0].remaining, 'remaining', 14)
-      if (windows[1]) meter(elements, 'front.second', 'front', 67, 1, 3, windows[1].remaining, 'remaining', 14)
-      else if (used !== undefined) meter(elements, 'front.second', 'front', 67, 1, 3, used, 'used', 14)
+      const first = windows[0] && frontMeter('front.first', 62, `quota:${windows[0].id}`, windows[0].remaining)
+      const second = windows[1] ? frontMeter('front.second', 67, `quota:${windows[1].id}`, windows[1].remaining)
+        : chat && frontMeter('front.second', 67, `context:${chat.id}`, used, 'used')
+      front(status, detail.replaceAll(' / ', '·'), undefined, statusColors[status], first || second ? 44 : 53)
       line(0, chat ? chat.project : 'No local chats yet')
       if (chat) {
-        line(1, chat.step && status !== 'Stale' ? `${status} / ${chat.step}` : status)
+        line(1, tool && status !== 'Stale' ? `${status} / ${tool}` : status)
         if (chat.model) line(2, [chat.model, chat.effort].filter(Boolean).join(' / '), gray)
         const agents = chat.agents ?? []
         line(3, agents.length ? `Agents ${agents.filter(agent => isRunning(chatStatus(agent, now))).length}/${agents.length}` : `Activity ${age(chat.activityAt, now).toLowerCase()}`, gray)
@@ -259,8 +291,8 @@ export function render(view: Dashboard): Element[] {
         break
       }
       const reset = (preferences.reset === 'Time left' ? resetCountdown(selectedWindow, now) : resetTime(selectedWindow)) ?? 'No reset time'
-      front(quotaLabel(selectedWindow), view.focus ? `> ${reset}` : reset, `${Math.floor(selectedWindow.remaining)}%`)
-      meter(elements, 'front.meter', 'front', 18, 14, 52, selectedWindow.remaining)
+      front(quotaLabel(selectedWindow), view.focus ? `> ${reset}` : reset, `${Math.floor(selectedWindow.remaining)}%`, white, 48)
+      frontMeter('front.meter', 67, `quota:${selectedWindow.id}`, selectedWindow.remaining)
       const start = Math.floor(Math.max(0, windows.indexOf(selectedWindow)) / 2) * 2
       windows.slice(start, start + 2).forEach((row, index) => {
         const y = 22 + index * 24
@@ -274,20 +306,21 @@ export function render(view: Dashboard): Element[] {
       label('back.footer', 'back', 4, 71, stale ? `Last seen ${age(quota?.at ?? 0, now)}` : windows.length > 1 ? view.focus ? 'Wheel: quota / Start: done' : 'OK: choose quota' : 'Start: quota menu', 142, 'tiny', gray)
       break
     }
-    case 'Context':
+    case 'Context': {
       line(0, chat?.project ?? 'Select a chat')
+      const hasMeter = chat && frontMeter('front.meter', 67, `context:${chat.id}`, used, 'used')
       if (used === undefined || !chat?.context) {
-        front(page, 'No sample yet')
+        front(page, 'No sample yet', undefined, white, hasMeter ? 48 : 53)
         line(1, 'No context sample yet', gray)
       } else {
         const format = preferences.counts === 'Exact' ? (value: number) => value.toLocaleString('en-US') : compactTokens.format
-        front(page, `${format(chat.context.used)} / ${format(chat.context.capacity)}`, `${used}%`)
-        meter(elements, 'front.meter', 'front', 18, 14, 52, used, 'used')
+        front(page, `${format(chat.context.used)} / ${format(chat.context.capacity)}`, `${used}%`, white, 48)
         line(1, `${used}% used  /  ${chat.context.used.toLocaleString('en-US')} of ${chat.context.capacity.toLocaleString('en-US')}`)
-        meter(elements, 'back.context', 'back', 4, 44, 142, used, 'used')
+        meter(elements, 'back.context', 'back', 4, 44, 142, used)
         line(3, `Last sample ${age(chat.context.at, now).toLowerCase()}`, gray)
       }
       break
+    }
     case 'Chats': {
       const target = view.chats.find(item => item.id === view.chatCandidateId) ?? chat
       const index = view.chats.findIndex(item => item.id === target?.id)

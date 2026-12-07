@@ -3,15 +3,18 @@ import { request as httpRequest } from 'node:http'
 import { request as httpsRequest } from 'node:https'
 import { setTimeout as sleep } from 'node:timers/promises'
 import protobuf from 'protobufjs'
+import WebSocket from 'ws'
+import { barHeaders } from './device.ts'
 import type { Element } from './display.ts'
 
 const application = 'app.edm115.codex'
 const displayPath = '/api/display/draw'
+type DrawnElement = { element: Element, renewAt: number }
 
 // Input fields from the BUSY Bar state stream schema. Other fields are skipped by the decoder
 const schema = protobuf.parse(`
   syntax = "proto3";
-  message State { uint64 timestamp = 1; repeated Update updates = 2; }
+  message State { fixed64 timestamp = 1; repeated Update updates = 2; }
   message Update { Input input = 11; }
   message Input {
     oneof event {
@@ -29,12 +32,14 @@ type WireInput = { buttonEvent?: { button: number, action: number }, switchEvent
 export type BarInput = { type: 'wheel', delta: number } | { type: 'button', key: 'ok' | 'back' } | { type: 'start', edge: 'press' | 'release', at: number } | { type: 'mode', position: number }
 
 type TimedInput = { at: number, receivedAt: number }
+export const startHoldDuration = 700
+export const startHoldHostLimit = 8500
 
 export function heldStart(press: TimedInput, release: TimedInput): boolean {
   const deviceDuration = release.at - press.at
   const hostDuration = release.receivedAt - press.receivedAt
   // The HTTP input endpoint toggles both edges together; require a hold on both clocks
-  return Number.isSafeInteger(press.at) && Number.isSafeInteger(release.at) && press.at > 0 && deviceDuration >= 700 && deviceDuration <= 8000 && hostDuration >= 650 && hostDuration <= 8500
+  return Number.isSafeInteger(press.at) && Number.isSafeInteger(release.at) && press.at > 0 && deviceDuration >= startHoldDuration && deviceDuration <= 8000 && hostDuration >= 650 && hostDuration <= startHoldHostLimit
 }
 
 export function decodeInputs(frame: Uint8Array): BarInput[] {
@@ -55,24 +60,34 @@ export function decodeInputs(frame: Uint8Array): BarInput[] {
 
 export class BusyBar {
   #base: URL
-  #elements = new Map<string, Element>()
+  #token?: string
+  #elements = new Map<string, DrawnElement>()
   #refreshNeeded = false
+  #drawGeneration = 0
   #ownsDisplay = false
   #assetFiles?: Promise<Map<string, number>>
-  constructor(base: URL) { this.#base = base }
+  constructor(base: URL, token?: string) { this.#base = base; this.#token = token }
 
-  async isUSB(): Promise<boolean> {
+  async controlTransport(allowWifi: boolean): Promise<'usb' | 'wifi' | undefined> {
     const result = await this.#request('/api/transport', 'GET')
-    return result.ok && JSON.parse(result.body)?.type === 'usb'
+    if (!result.ok) return
+    const type = JSON.parse(result.body)?.type
+    if (type === 'usb') return 'usb'
+    if (type !== 'wifi' || !allowWifi || !this.#token) return
+    const endpoint = '/api/status/firmware'
+    const anonymous = await this.#request(endpoint, 'GET', undefined, false)
+    if (anonymous.status !== 403 && anonymous.status !== 401) return
+    if ((await this.#request(endpoint, 'GET')).ok) return 'wifi'
   }
 
-  #request(path: string | URL, method: 'GET' | 'POST' | 'DELETE', body?: string | Uint8Array) {
+  #request(path: string | URL, method: 'GET' | 'POST' | 'DELETE', body?: string | Uint8Array, authenticate = true) {
     const url = new URL(path, this.#base)
     const send = url.protocol === 'https:' ? httpsRequest : httpRequest
-    const headers = body === undefined ? undefined : {
+    const content = body === undefined ? {} : {
       'Content-Type': typeof body === 'string' ? 'application/json' : 'application/octet-stream',
       'Content-Length': typeof body === 'string' ? Buffer.byteLength(body) : body.byteLength,
     }
+    const headers = { ...barHeaders(authenticate ? this.#token : undefined), ...content }
     // Firmware 1.5.1 pads Content-Length, which Node's fetch can fail to read
     return new Promise<{ status: number, ok: boolean, body: string }>((resolve, reject) => {
       const request = send(url, { method, headers, signal: AbortSignal.timeout(3500) }, response => {
@@ -101,6 +116,18 @@ export class BusyBar {
     this.#assetFiles = undefined
   }
 
+  invalidateDraw() {
+    this.#refreshNeeded = true
+    this.#drawGeneration++
+  }
+
+  get nextDrawAt(): number {
+    if (this.#refreshNeeded) return 0
+    let next = Infinity
+    for (const { renewAt } of this.#elements.values()) next = Math.min(next, renewAt)
+    return next
+  }
+
   async upload(bytes: Uint8Array, name = 'logo', extension: 'anim' | 'snd' = 'anim'): Promise<string> {
     const file = `codex-${name}-${createHash('sha256').update(bytes).digest('hex').slice(0, 12)}.${extension}`
     const files = await (this.#assetFiles ??= this.#listAssets().catch(() => new Map()))
@@ -114,18 +141,26 @@ export class BusyBar {
     return file
   }
 
-  async draw(elements: Element[], { blink, refresh = false }: { blink?: string, refresh?: boolean } = {}): Promise<boolean> {
-    const next = new Map(elements.map(element => [element.id, element]))
+  async draw(elements: Element[], { blink, force = false }: { blink?: string, force?: boolean } = {}): Promise<boolean> {
+    const now = Date.now()
+    const generation = this.#drawGeneration
+    const ids = new Set(elements.map(element => element.id))
     // Firmware removes expired widgets during the same draw that updates the remaining widgets
-    const expired = [...this.#elements.values()].filter(element => !next.has(element.id))
-      .map(({ timeout: _timeout, ...element }) => ({ ...element, display_until: '1' }))
-    const changed = refresh || this.#refreshNeeded ? elements : elements.filter(element => JSON.stringify(element) !== JSON.stringify(this.#elements.get(element.id)))
+    const expired = [...this.#elements.values()].flatMap(({ element: { timeout: _timeout, ...element } }) => ids.has(element.id) ? [] : [{ ...element, display_until: '1' }])
+    const changed = force || this.#refreshNeeded ? elements : elements.filter(element => {
+      const previous = this.#elements.get(element.id)
+      return !previous || now >= previous.renewAt || JSON.stringify(element) !== JSON.stringify(previous.element)
+    })
     if (!changed.length && !expired.length && !blink) return true
     // The draw must include a visible widget even when it only retires widgets or blinks
     const visible = changed.length ? changed : elements.slice(0, 1)
     this.#ownsDisplay = true
     this.#refreshNeeded = true
-    for (const element of elements) this.#elements.set(element.id, element)
+    for (const element of visible) {
+      const lifetime = element.timeout * 1000
+      const renewAt = lifetime ? now + lifetime - Math.min(2000, lifetime / 4) : Infinity
+      this.#elements.set(element.id, { element, renewAt })
+    }
     const result = await this.#request(displayPath, 'POST', JSON.stringify({
       application_name: application, priority: 30, led_notification_color: blink, elements: [...expired, ...visible],
     }))
@@ -135,8 +170,8 @@ export class BusyBar {
       return false
     }
     if (!result.ok) throw new Error(`BUSY draw HTTP ${result.status}: ${result.body.slice(0, 160)}`)
-    this.#elements = next
-    this.#refreshNeeded = false
+    for (const id of this.#elements.keys()) if (!ids.has(id)) this.#elements.delete(id)
+    this.#refreshNeeded = generation !== this.#drawGeneration
     return true
   }
 
@@ -163,28 +198,30 @@ export class BusyBar {
   async listenStatus(signal: AbortSignal, receive: (packet: Uint8Array) => void, connection: (online: boolean) => void): Promise<void> {
     const url = new URL('/api/status/ws', this.#base)
     url.protocol = this.#base.protocol === 'https:' ? 'wss:' : 'ws:'
+    // Firmware 1.5.1 authenticates the WebSocket upgrade using the query parameter
+    if (this.#token) url.searchParams.set('x-api-token', this.#token)
     while (!signal.aborted) {
       await new Promise<void>(resolve => {
-        const ws = new WebSocket(url)
+        const ws = new WebSocket(url, { handshakeTimeout: 4000, maxPayload: 128 * 1024, perMessageDeflate: false })
         ws.binaryType = 'arraybuffer'
-        const abort = () => { ws.close(); finish() }
-        const timer = setTimeout(abort, 4000)
+        const abort = () => ws.terminate()
         function finish() {
-          clearTimeout(timer)
           signal.removeEventListener('abort', abort)
+          connection(false)
           resolve()
         }
         signal.addEventListener('abort', abort, { once: true })
-        ws.addEventListener('open', () => {
-          clearTimeout(timer)
+        ws.once('close', finish)
+        ws.on('error', () => { /* Close also fires on a failed handshake */ })
+        if (signal.aborted) { abort(); return }
+        ws.once('open', () => {
           connection(true)
           ws.send(JSON.stringify({ enable: true, send: 'all' }))
         })
-        ws.addEventListener('message', ({ data }) => {
+        ws.on('message', data => {
           if (!(data instanceof ArrayBuffer) || signal.aborted) return
           try { receive(new Uint8Array(data)) } catch { /* Skip malformed status packets */ }
         })
-        ws.addEventListener('close', () => { connection(false); finish() })
       })
       await sleep(2000, undefined, { signal }).catch(() => undefined)
     }

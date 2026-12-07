@@ -16,9 +16,16 @@
     #status[data-live]::before { background: #78ddb3; }
     .screens { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: clamp(.85rem, 3vw, 1.5rem); align-items: start; }
     figure { min-width: 0; margin: 0; padding: clamp(.75rem, 2vw, 1.25rem); background: #191b25; border: 1px solid #2e3140; border-radius: 1rem; }
-    figcaption { display: flex; flex-wrap: wrap; justify-content: space-between; gap: .4rem; margin-bottom: .85rem; font-weight: 650; }
-    figcaption span { font-size: .85rem; color: #adb2c6; font-weight: 400; }
+    figcaption { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .4rem 1rem; margin-bottom: .85rem; font-weight: 650; }
+    .screen-spec { font-size: .85rem; color: #adb2c6; font-weight: 400; margin-inline-start: .4rem; }
+    .front-view { display: flex; flex-wrap: wrap; gap: .25rem; min-inline-size: 0; border: 0; padding: 0; margin: 0; }
+    .front-view legend { position: absolute; inline-size: 1px; block-size: 1px; clip-path: inset(50%); overflow: hidden; white-space: nowrap; }
+    .front-view label { display: flex; align-items: center; gap: .35rem; min-block-size: 1.75rem; padding: .2rem .4rem; cursor: pointer; color: #cdd1e0; font-size: .8rem; font-weight: 500; }
+    .front-view input { margin: 0; accent-color: #9dc1ff; }
+    .front-view input:focus-visible { outline: 2px solid #b1caff; outline-offset: 3px; }
     canvas { display: block; inline-size: 100%; block-size: auto; background: #000; border: 1px solid #292b36; border-radius: .35rem; image-rendering: pixelated; }
+    canvas[hidden] { display: none; }
+    #front-leds { background: linear-gradient(155deg, #10141d, #020305 57%); border-color: #303847; image-rendering: auto; }
     @media (max-width: 44rem) { .screens { grid-template-columns: minmax(0, 1fr); } }
   </style>
   <script type="module" src="/preview.js"></script>
@@ -31,11 +38,19 @@
     </header>
     <div class="screens">
       <figure>
-        <figcaption>Front <span>72 × 16 · Color</span></figcaption>
+        <figcaption>
+          <div>Front <span class="screen-spec">72 × 16 · Color</span></div>
+          <fieldset id="front-view" class="front-view">
+            <legend>Front display appearance</legend>
+            <label><input type="radio" name="front-view" value="pixels" checked> Pixels</label>
+            <label><input type="radio" name="front-view" value="leds"> LEDs</label>
+          </fieldset>
+        </figcaption>
         <canvas id="front" width="72" height="16" role="img" aria-label="Live BUSY Bar front display"></canvas>
+        <canvas id="front-leds" width="576" height="128" role="img" aria-label="Live BUSY Bar front display in LED view" hidden></canvas>
       </figure>
       <figure>
-        <figcaption>Back <span>160 × 80 · Grayscale</span></figcaption>
+        <figcaption><div>Back <span class="screen-spec">160 × 80 · Grayscale</span></div></figcaption>
         <canvas id="back" width="160" height="80" role="img" aria-label="Live BUSY Bar rear display"></canvas>
       </figure>
     </div>

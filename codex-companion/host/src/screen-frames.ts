@@ -2,6 +2,7 @@ import { get as httpGet } from 'node:http'
 import { get as httpsGet } from 'node:https'
 import { inflateSync } from 'node:zlib'
 import protobuf from 'protobufjs'
+import { barHeaders } from './device.ts'
 
 // Screen fields from the BUSY Bar state stream schema
 const schema = protobuf.parse(`
@@ -21,11 +22,11 @@ const schema = protobuf.parse(`
 type WireFrame = { screen: number, width: number, height: number, encoding: number, pixelFormat: number, data: Uint8Array }
 export type ScreenFrame = { screen: 'front' | 'back', format: 'bgr' | 'gray8' | 'gray4', pixels: string }
 
-export function readRearFrame(device: URL, signal: AbortSignal): Promise<ScreenFrame> {
+export function readRearFrame(device: URL, signal: AbortSignal, token?: string): Promise<ScreenFrame> {
   return new Promise((resolve, reject) => {
     const url = new URL('/api/screen?display=1', device)
     const get = url.protocol === 'https:' ? httpsGet : httpGet
-    const request = get(url, { signal }, response => {
+    const request = get(url, { signal, headers: barHeaders(token) }, response => {
       let payload = ''
       response.setEncoding('ascii')
       response.on('data', chunk => {

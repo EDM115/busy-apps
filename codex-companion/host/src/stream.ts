@@ -3,11 +3,12 @@ import { createServer, type ServerResponse } from 'node:http'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { BusyBar } from './busy.ts'
+import { deviceOptions } from './device.ts'
 import { decodeScreenFrames, readRearFrame, type ScreenFrame } from './screen-frames.ts'
 
-const { values } = parseArgs({ options: { device: { type: 'string' }, port: { type: 'string' }, help: { type: 'boolean', short: 'h' } } })
+const { values } = parseArgs({ options: { device: { type: 'string' }, 'token-file': { type: 'string' }, port: { type: 'string' }, help: { type: 'boolean', short: 'h' } } })
 if (values.help) {
-  console.log('Usage: npm run stream -- [--device http://10.0.4.20] [--port 8787]')
+  console.log('Usage: npm run stream -- [--device http://10.0.4.20] [--token-file PATH] [--port 8787]')
 } else {
   await serve().catch(error => {
     console.error(error instanceof Error ? error.message : 'Could not start the preview')
@@ -16,13 +17,12 @@ if (values.help) {
 }
 
 async function serve() {
-  const device = new URL(values.device ?? 'http://10.0.4.20')
-  if (!['http:', 'https:'].includes(device.protocol) || device.username || device.password) throw new Error('Use an HTTP(S) device URL without credentials')
+  const { url: device, token } = await deviceOptions(values.device, values['token-file'])
   const port = Number(values.port ?? 8787)
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Choose a TCP port from 1 to 65535')
 
   const [page, script] = await Promise.all(['preview.html', 'preview.js'].map(file => readFile(new URL(`../web/${file}`, import.meta.url))))
-  const bar = new BusyBar(device)
+  const bar = new BusyBar(device, token)
   const clients = new Set<ServerResponse>()
   const latest = new Map<ScreenFrame['screen'], string>()
   let capture: AbortController | undefined
@@ -52,7 +52,7 @@ async function serve() {
       const start = performance.now()
       let delay = 50
       try {
-        const frame = await readRearFrame(device, signal)
+        const frame = await readRearFrame(device, signal, token)
         if (!signal.aborted) publish(frame)
       } catch {
         delay = 500

@@ -46,7 +46,7 @@ test('the scanner groups newer nested subagent rollouts under their own root cha
   assert.deepEqual(chats.map(chat => chat.id), ['first', 'second', 'third'])
   assert.deepEqual(chats[0].agents, [
     { id: 'researcher', name: 'planner/researcher', status: 'Ended', activityAt: at + 2000 },
-    { id: 'planner', name: 'planner', status: 'Tool', step: 'exec', activityAt: at + 1000 },
+    { id: 'planner', name: 'planner', status: 'Tool', step: 'Code Mode', activityAt: at + 1000 },
   ])
   assert.deepEqual(chats[1].agents, [{ id: 'implementer', name: 'Hopper', status: 'Working', activityAt: at }])
   assert.equal(chats[2].agents, undefined)
@@ -89,4 +89,36 @@ test('recent child activity keeps its older root within the recent chats limit',
   assert.equal(chats[0].activityAt, at)
   assert.equal(chats[0].agents?.[0].id, 'new-child')
   assert.equal(chats.at(-1)?.id, 'root-2')
+})
+
+test('a Computer Use call is labelled by its namespace without renaming other js tools', async t => {
+  const { scan, add } = await fixture(t)
+  await add('computer', {}, 2, event('task_started'), line('response_item', { type: 'function_call', call_id: 'tool-1', name: 'js', namespace: 'mcp__cua_repl' }, 1))
+  await add('script', {}, 1, event('task_started'), line('response_item', { type: 'function_call', call_id: 'tool-2', name: 'js', namespace: 'mcp__node_repl' }, 1))
+  assert.deepEqual((await scan()).map(chat => [chat.id, chat.status, chat.step]), [['computer', 'Tool', 'Computer use'], ['script', 'Tool', 'js']])
+})
+
+test('Code Mode labels come from static calls in the rollout JavaScript', async t => {
+  const { scan, add } = await fixture(t)
+  const active = await add('cell', {}, 1, event('task_started'), line('response_item', {
+    type: 'custom_tool_call', call_id: 'code', name: 'exec',
+    input: `// tools.apply_patch('ignored')
+      const sample = "tools.write_stdin({})";
+      await tools.exec_command({ cmd: "private command" });
+      await tools["mcp__cua_repl__js"]({});
+      await tools.exec_command({});
+      return sample;`,
+  }, 1))
+  assert.equal((await scan())[0].step, 'Shell command / Computer use')
+
+  await appendFile(active, line('response_item', { type: 'custom_tool_call_output', call_id: 'code' }, 2))
+  for (const [id, input] of [
+    ['dynamic', 'await tools[chosenName]({})'],
+    ['shadow', 'function run(tools) { return tools.exec_command({}) }; run(local)'],
+    ['incomplete', 'await tools.exec_command({'],
+  ]) {
+    await appendFile(active, line('response_item', { type: 'custom_tool_call', call_id: id, name: 'exec', input }, 3))
+    assert.equal((await scan())[0].step, 'Code Mode')
+    await appendFile(active, line('response_item', { type: 'custom_tool_call_output', call_id: id }, 4))
+  }
 })

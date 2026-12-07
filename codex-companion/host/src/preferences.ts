@@ -71,10 +71,16 @@ const labels: Record<MenuAction, string> = {
   model: 'Codex model', effort: 'Thinking level', serviceTier: 'Speed tier',
 }
 
-export function pageMenu(page: Page, preferences: Preferences, cue: string = 'Question', controlConfigured = true) {
+export type ControlMode = 'none' | 'desktop' | 'shared'
+
+export function pageMenu(page: Page, preferences: Preferences, cue: string = 'Question', controlMode: ControlMode = 'none') {
   return menuKeys[page].map(action => {
     const current = isPreference(action) ? preferences[action] : action === 'nextCue' ? cue : undefined
     const value = typeof current === 'boolean' ? current ? 'On' : 'Off' : current
     return { action, label: labels[action], value }
-  }).filter(({ action }) => controlConfigured || !['requests', 'interrupt', 'model', 'effort', 'serviceTier'].includes(action))
+  }).filter(({ action }) => {
+    if (action === 'requests') return controlMode !== 'none'
+    if (['interrupt', 'model', 'effort', 'serviceTier'].includes(action)) return controlMode === 'shared'
+    return true
+  })
 }
