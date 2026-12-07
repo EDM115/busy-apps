@@ -54,24 +54,27 @@ export async function writePreferences(path: string, preferences: Preferences): 
 }
 
 const menuKeys = {
-  Overview: ['overview', 'motion'],
+  Overview: ['requests', 'interrupt', 'overview', 'motion'],
   Usage: ['chooseQuota', 'reset', 'refreshQuota'],
   Context: ['counts'],
-  Chats: ['chooseChat', 'order'],
-  Settings: ['sound', 'lights', 'scroll', 'motion', 'nextCue', 'playCue'],
+  Chats: ['chooseChat', 'order', 'nextWaiting'],
+  Agents: ['chooseAgent'],
+  Settings: ['model', 'effort', 'serviceTier', 'sound', 'lights', 'scroll', 'motion', 'nextCue', 'playCue'],
 } as const satisfies Record<Page, readonly MenuAction[]>
 
-type MenuAction = PreferenceKey | 'chooseQuota' | 'refreshQuota' | 'chooseChat' | 'nextCue' | 'playCue'
+type MenuAction = PreferenceKey | 'chooseQuota' | 'refreshQuota' | 'chooseChat' | 'chooseAgent' | 'nextWaiting' | 'nextCue' | 'playCue' | 'requests' | 'interrupt' | 'model' | 'effort' | 'serviceTier'
 const labels: Record<MenuAction, string> = {
   overview: 'Home detail', reset: 'Reset display', counts: 'Token counts', order: 'Chat order',
   motion: 'Background', scroll: 'Text scroll', sound: 'Sounds', lights: 'Status lights',
   chooseQuota: 'Choose quota', refreshQuota: 'Refresh quota', chooseChat: 'Choose chat', nextCue: 'Test cue', playCue: 'Play cue',
+  chooseAgent: 'Choose agent', nextWaiting: 'Next waiting', requests: 'Requests', interrupt: 'Stop turn',
+  model: 'Codex model', effort: 'Thinking level', serviceTier: 'Speed tier',
 }
 
-export function pageMenu(page: Page, preferences: Preferences, cue: string = 'Question') {
+export function pageMenu(page: Page, preferences: Preferences, cue: string = 'Question', controlConfigured = true) {
   return menuKeys[page].map(action => {
     const current = isPreference(action) ? preferences[action] : action === 'nextCue' ? cue : undefined
     const value = typeof current === 'boolean' ? current ? 'On' : 'Off' : current
     return { action, label: labels[action], value }
-  })
+  }).filter(({ action }) => controlConfigured || !['requests', 'interrupt', 'model', 'effort', 'serviceTier'].includes(action))
 }

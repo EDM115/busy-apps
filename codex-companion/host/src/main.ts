@@ -3,15 +3,17 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
-import { BusyBar, type BarInput } from './busy.ts'
+import { AppServer } from './app-server.ts'
+import { BusyBar, heldStart, type BarInput } from './busy.ts'
 import { readAccountQuota, type AccountQuota } from './codex.ts'
-import { pages, redrawInterval, render, type Dashboard } from './display.ts'
+import { advanceControl, canSubmit, interruptSteps, notice, panelFor, requestSteps, scrollControl, settingsSteps, type ControlStep, type Intent } from './control.ts'
+import { groupStatus, needsAttention, pages, redrawInterval, render, type Dashboard } from './display.ts'
 import { alertColors, alerts, alertSound, isAlert, type Alert } from './feedback.ts'
 import { readLogoInfo } from './logo.ts'
 import { motionAnimation } from './motion.ts'
 import { showPermission } from './permission.ts'
 import { defaultPreferences, isPreference, nextPreference, pageMenu, readPreferences, writePreferences } from './preferences.ts'
-import { chatStatus, createSessionScanner, type Chat, type ChatStatus } from './sessions.ts'
+import { createSessionScanner, type Chat, type ChatStatus } from './sessions.ts'
 import type { QuotaSample } from './usage.ts'
 
 const defaultDevice = 'http://10.0.4.20'
@@ -29,11 +31,12 @@ function currentQuota(chats: Chat[], accountQuota: AccountQuota | undefined): Qu
 
 async function main() {
   const { values } = parseArgs({ allowNegative: true, options: {
-    device: { type: 'string' }, logo: { type: 'string' }, sound: { type: 'boolean' }, preview: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+    device: { type: 'string' }, control: { type: 'string' }, logo: { type: 'string' }, sound: { type: 'boolean' }, preview: { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
   } })
   if (values.help) {
     console.log(`Codex Companion for BUSY Bar
   --device URL    BUSY Bar base URL, defaults to ${defaultDevice}
+  --control URL   Enable Codex control via unix:// or a numeric loopback WebSocket
   --logo FILE     A BUSY .anim logo up to 16x16 pixels, defaults to assets/logo.anim
   --sound / --no-sound   Override the saved sound setting for this run
   --preview       Print the current dashboard summary without connecting to a Bar
@@ -53,7 +56,7 @@ async function main() {
       const [scanned, quota] = await Promise.all([scan(), readAccountQuota(signal).catch(() => undefined)])
       const now = Date.now()
       const chats = await Promise.all(scanned.map(chat => showPermission(chat, now)))
-      console.table(chats.map(chat => ({ project: chat.project, client: chat.client, status: chatStatus(chat, now), model: chat.model, effort: chat.effort, contextUsed: chat.context?.used, contextCapacity: chat.context?.capacity })))
+      console.table(chats.map(chat => ({ project: chat.project, client: chat.client, status: groupStatus(chat, now), agents: chat.agents?.length ?? 0, model: chat.model, effort: chat.effort, contextUsed: chat.context?.used, contextCapacity: chat.context?.capacity })))
       console.table(currentQuota(chats, quota)?.rows.map(row => ({ window: row.label, remaining: `${Math.floor(row.remaining)}%`, resets: row.resetsAt ? new Date(row.resetsAt * 1000).toLocaleString() : 'Unavailable' })) ?? [])
       return
     }
@@ -77,6 +80,8 @@ async function main() {
 
     let wakeup: AbortController | undefined
     const wake = () => wakeup?.abort()
+    const control = values.control ? new AppServer(values.control, codexHome, wake) : undefined
+    const controlRun = control?.run(signal)
 
     let quota: AccountQuota | undefined
     let quotaRequest: Promise<void> | undefined
@@ -89,13 +94,19 @@ async function main() {
 
     let chats: Chat[] = []
     let selectedId: string | undefined
+    let agentIndex = 0
     let pageIndex = 0
     let focus = false
+    let chatCandidateId: string | undefined
+    let quotaCandidate = 0
     let menuIndex: number | undefined
     let testCueIndex = 0
     let quotaOffset = 0
     let mode: number | undefined
     let controlsOnline = false
+    let usb = false
+    let transportGeneration = 0
+    let transportRequest: Promise<void> | undefined
     let logo: Dashboard['logo']
     let logoFailed = false
     let motion: string | undefined
@@ -106,13 +117,71 @@ async function main() {
     let pendingAlert: { kind: Alert, chatId?: string } | undefined
     let waitingForBar = false
     let drawDue = 0
+    let controlStep: ControlStep | undefined
+    let drawnStep: ControlStep | undefined
+    let hold: { step: ControlStep, at: number, receivedAt: number } | undefined
+    let submission: { step: Extract<ControlStep, { kind: 'review' }>, receivedAt: number } | undefined
+    let controlRequest: Promise<void> | undefined
     const canDraw = () => mode === undefined || mode === 3
+    const canControl = () => Boolean(control?.connected && controlsOnline && usb && mode === 3 && !waitingForBar)
     const cycle = (index: number, delta: number, length: number) => ((index + delta) % length + length) % length
     const visibleChats = () => preferences.order === 'Name' ? chats.toSorted((a, b) => a.project.localeCompare(b.project, 'en')) : chats
+    const selectedChat = () => chats.find(chat => chat.id === selectedId)
+    const menuFor = (page: typeof pages[number]) => pageMenu(page, currentPreferences(), alerts[testCueIndex], Boolean(control))
+
+    function openPicker(page: typeof pages[number]) {
+      focus = page === 'Chats' ? chats.length > 0 : page === 'Agents' ? Boolean(selectedChat()?.agents?.length) : Boolean(currentQuota(chats, quota)?.rows.length)
+      chatCandidateId = selectedId
+      quotaCandidate = quotaOffset
+    }
+
+    function finishPicker(page: typeof pages[number], confirm: boolean) {
+      if (confirm && page === 'Chats' && chats.some(chat => chat.id === chatCandidateId)) selectChat(chatCandidateId)
+      if (confirm && page === 'Usage' && quotaCandidate < (currentQuota(chats, quota)?.rows.length ?? 0)) quotaOffset = quotaCandidate
+      focus = false
+      chatCandidateId = undefined
+    }
+
+    function selectChat(id?: string) {
+      if (id === selectedId) return
+      selectedId = id
+      agentIndex = 0
+      controlStep = undefined
+      hold = undefined
+      control?.select(id)
+    }
+
+    function openControl(action: 'requests' | 'interrupt' | 'model' | 'effort' | 'serviceTier') {
+      const selected = selectedChat()
+      const live = control?.get(selected?.id)
+      const scope = selected ? `${selected.project} #${selected.id.slice(-6)}` : 'No chat selected'
+      if (!live || !canControl()) {
+        const detail = !control?.connected ? 'Connect shared Codex' : !live ? 'Open on shared server' : !usb ? 'Connect Bar by USB' : mode !== 3 ? 'Switch out, then to APPS' : 'Return to the dashboard'
+        controlStep = notice('Codex control', scope, detail)
+        return
+      }
+      controlStep = action === 'requests' ? requestSteps(live, scope, Date.now())
+        : action === 'interrupt' ? interruptSteps(live, scope) : settingsSteps(action, live, scope)
+    }
+
+    function currentIntent(intent: Intent) {
+      const id = intent.kind === 'reply' ? intent.request.threadId : intent.id
+      const live = control?.get(id)
+      if (!live || live.id !== selectedId) return false
+      if (intent.kind === 'reply') return intent.request.expiresAt > Date.now() && live.requests.includes(intent.request)
+      return intent.kind === 'update' ? live.settings === intent.expected : live.turnId === intent.turnId
+    }
+
+    async function sendIntent(intent: Intent) {
+      if (!control || !canControl() || !currentIntent(intent)) throw new Error('The chat or request changed')
+      if (intent.kind === 'reply') control.reply(intent.request, intent.result)
+      else if (intent.kind === 'update') await control.update(intent.id, intent.expected, intent.patch)
+      else await control.interrupt(intent.id, intent.turnId)
+    }
 
     function activateMenu(page: typeof pages[number], index: number) {
       const current = currentPreferences()
-      const action = pageMenu(page, current, alerts[testCueIndex])[index].action
+      const action = menuFor(page)[index].action
       if (isPreference(action)) {
         preferences = nextPreference(action === 'sound' ? current : preferences, action)
         if (action === 'sound') soundOverride = undefined
@@ -121,11 +190,18 @@ async function main() {
       } else if (action === 'refreshQuota') {
         refreshQuota()
         menuIndex = undefined
-      } else if (action === 'chooseQuota' || action === 'chooseChat') {
-        focus = action === 'chooseChat' ? chats.length > 0 : Boolean(currentQuota(chats, quota)?.rows.length)
+      } else if (action === 'chooseQuota' || action === 'chooseChat' || action === 'chooseAgent') {
+        openPicker(page)
+        menuIndex = undefined
+      } else if (action === 'nextWaiting') {
+        const ordered = visibleChats()
+        const index = ordered.findIndex(chat => chat.id === selectedId)
+        const next = [...ordered.slice(index + 1), ...ordered.slice(0, index + 1)].find(chat => needsAttention(groupStatus(chat, Date.now())))
+        if (next) selectChat(next.id)
         menuIndex = undefined
       } else if (action === 'nextCue') testCueIndex = cycle(testCueIndex, 1, alerts.length)
-      else pendingAlert = { kind: alerts[testCueIndex] }
+      else if (action === 'playCue') pendingAlert = { kind: alerts[testCueIndex] }
+      else openControl(action)
     }
 
     function playAlert(kind: Alert, test: boolean) {
@@ -140,44 +216,83 @@ async function main() {
       if (event.type === 'mode') {
         mode = event.position
         focus = false
+        chatCandidateId = undefined
         menuIndex = undefined
+        controlStep = undefined
+        hold = undefined
+        submission = undefined
         drawDue = 0
         wake()
         return
       }
       if (!canDraw()) return
       const page = pages[pageIndex]
+      if (event.type !== 'start') hold = undefined
+      if (event.type === 'start' && event.edge === 'press') {
+        hold = controlStep && controlStep === drawnStep && canSubmit(controlStep) && canControl()
+          ? { step: controlStep, at: event.at, receivedAt: performance.now() } : undefined
+        return
+      }
+      if (controlStep) {
+        if (controlRequest) return
+        if (event.type === 'button' && event.key === 'back') controlStep = undefined
+        else if (controlStep === drawnStep) {
+          if (event.type === 'wheel') controlStep = scrollControl(controlStep, event.delta)
+          else if (controlStep.kind === 'review' && canSubmit(controlStep)) {
+            const release = event.type === 'start' ? { at: event.at, receivedAt: performance.now() } : undefined
+            if (release && hold?.step === controlStep && heldStart(hold, release) && canControl()) submission = { step: controlStep, receivedAt: release.receivedAt }
+          } else controlStep = advanceControl(controlStep)
+        }
+        hold = undefined
+        wake()
+        return
+      }
       if (menuIndex !== undefined) {
-        if (event.type === 'wheel') menuIndex = cycle(menuIndex, event.delta, pageMenu(page, currentPreferences()).length)
-        else if (event.key === 'ok') activateMenu(page, menuIndex)
+        if (event.type === 'wheel') menuIndex = cycle(menuIndex, event.delta, menuFor(page).length)
+        else if (event.type === 'start' || event.key === 'ok') activateMenu(page, menuIndex)
         else menuIndex = undefined
       } else if (event.type === 'wheel') {
         if (focus && page === 'Chats') {
           const ordered = visibleChats()
           if (ordered.length) {
-            const index = Math.max(0, ordered.findIndex(chat => chat.id === selectedId))
-            selectedId = ordered[cycle(index, event.delta, ordered.length)].id
+            const index = Math.max(0, ordered.findIndex(chat => chat.id === chatCandidateId))
+            chatCandidateId = ordered[cycle(index, event.delta, ordered.length)].id
           }
         } else if (focus && page === 'Usage') {
           const length = currentQuota(chats, quota)?.rows.length ?? 0
-          if (length) quotaOffset = cycle(quotaOffset, event.delta, length)
+          if (length) quotaCandidate = cycle(quotaCandidate, event.delta, length)
+        } else if (focus && page === 'Agents') {
+          const length = selectedChat()?.agents?.length ?? 0
+          if (length) agentIndex = cycle(agentIndex, event.delta, length)
         } else pageIndex = cycle(pageIndex, event.delta, pages.length)
-      } else if (event.key === 'ok' && ((page === 'Chats' && chats.length) || (page === 'Usage' && currentQuota(chats, quota)?.rows.length))) {
-        focus = !focus
+      } else if (event.type === 'start') {
+        if (focus) finishPicker(page, true)
+        else if (page === 'Overview' && canControl() && control?.get(selectedId)?.requests.some(request => request.expiresAt > Date.now())) openControl('requests')
+        else menuIndex = 0
+      } else if (event.key === 'ok' && ((page === 'Chats' && chats.length) || (page === 'Agents' && selectedChat()?.agents?.length) || (page === 'Usage' && currentQuota(chats, quota)?.rows.length))) {
+        if (focus) finishPicker(page, true)
+        else openPicker(page)
       } else if (event.key === 'back') {
-        if (focus) focus = false
+        if (focus) finishPicker(page, false)
         else pageIndex = 0
-      } else if (event.key === 'start') {
-        focus = false
-        menuIndex = 0
       }
       wake()
     }
 
     const input = bar.listen(signal, receive, online => {
       controlsOnline = online
+      const generation = ++transportGeneration
+      usb = false
+      hold = undefined
+      submission = undefined
+      controlStep = undefined
+      focus = false
+      chatCandidateId = undefined
       if (online) {
         mode = undefined
+        if (control) transportRequest = bar.isUSB().then(value => {
+          if (transportGeneration === generation && controlsOnline) { usb = value; wake() }
+        }).catch(() => undefined)
         bar.forgetAssets()
         logo = undefined
         logoFailed = false
@@ -205,12 +320,15 @@ async function main() {
           try {
             chats = await Promise.all((await scan()).map(chat => showPermission(chat, now)))
             lastScanError = ''
-            const next = new Map(chats.map(chat => [chat.id, chatStatus(chat, now)]))
-            const selected = chats.find(chat => chat.id === selectedId)
-            const previous = selected && statuses.get(selected.id)
-            const current = selected && next.get(selected.id)
-            if (selected && previous && current && previous !== current && isAlert(current) && (!pendingAlert || pendingAlert.chatId)) {
-              pendingAlert = { kind: current, chatId: selected.id }
+            const next = new Map(chats.map(chat => [chat.id, groupStatus(chat, now)]))
+            const changed = chats.find(chat => {
+              const status = next.get(chat.id)!
+              const prior = statuses.get(chat.id)
+              return status !== prior && (needsAttention(status) || (chat.id === selectedId && !!prior && isAlert(status)))
+            })
+            const kind = changed && next.get(changed.id)
+            if (changed && kind && isAlert(kind) && (!pendingAlert || pendingAlert.chatId)) {
+              pendingAlert = { kind, chatId: changed.id }
             }
             statuses = next
           } catch (error) {
@@ -219,11 +337,16 @@ async function main() {
             lastScanError = message
           }
         }
-        const selected = chats.find(chat => chat.id === selectedId) ?? chats[0]
-        selectedId = selected?.id
+        const selected = selectedChat() ?? chats[0]
+        selectChat(selected?.id)
+        const live = control?.get(selectedId)
+        const requests = live?.requests.filter(request => request.expiresAt > now) ?? []
         const snapshot = currentQuota(chats, quota)
         if (quotaOffset >= (snapshot?.rows.length ?? 0)) quotaOffset = 0
-        if (pendingAlert?.chatId && (selected?.id !== pendingAlert.chatId || chatStatus(selected, now) !== pendingAlert.kind)) pendingAlert = undefined
+        if (pendingAlert?.chatId) {
+          const alertChat = chats.find(chat => chat.id === pendingAlert?.chatId)
+          if (!alertChat || groupStatus(alertChat, now) !== pendingAlert.kind) pendingAlert = undefined
+        }
 
         try {
           if (canDraw() && !signal.aborted) {
@@ -243,11 +366,42 @@ async function main() {
               }).finally(() => { motionRequest = undefined })
             }
             const settings = currentPreferences()
-            const view: Dashboard = { page: pages[pageIndex], focus, selected, chats: visibleChats(), quota: snapshot, quotaOffset, logo, motion, preferences: settings, menuIndex, testCue: alerts[testCueIndex], controlsOnline, now }
+            if (controlStep?.kind === 'review' && !currentIntent(controlStep.intent)) {
+              controlStep = notice('Codex control', controlStep.scope, 'Request or chat changed')
+              hold = undefined
+            } else if (controlStep?.kind === 'choose' && (!live || !canControl())) {
+              controlStep = notice('Codex control', controlStep.scope, 'Connection changed')
+              hold = undefined
+            }
+            const step = controlStep
+            const liveAttention = requests.some(item => item.method !== 'item/tool/requestUserInput') ? 'Approval' : requests.length ? 'Question' : undefined
+            const page = pages[pageIndex]
+            const view: Dashboard = { page, focus, selected, chatCandidateId: focus && page === 'Chats' ? chatCandidateId : undefined, chats: visibleChats(), quota: snapshot, quotaOffset: focus && page === 'Usage' ? quotaCandidate : quotaOffset, logo, motion, preferences: settings, menuIndex, agentIndex, testCue: alerts[testCueIndex], controlsOnline, controlConfigured: Boolean(control), control: step && panelFor(step), liveRequests: canControl() ? requests.length : 0, liveAttention, liveSettings: live?.settings, now }
             let elements = render(view)
+            if (submission) {
+              const { step: confirmed, receivedAt } = submission
+              submission = undefined
+              if (!controlRequest && confirmed === step && confirmed === drawnStep && canControl() && currentIntent(confirmed.intent) && performance.now() - receivedAt < 5000) {
+                waitingForBar = !await bar.draw(elements, { refresh: true })
+                // Recheck the visible review, connection, and owning thread after the device confirms the draw
+                if (!signal.aborted && confirmed === controlStep && canControl() && currentIntent(confirmed.intent) && performance.now() - receivedAt < 5000) {
+                  controlStep = notice('Codex control', confirmed.scope, 'Sending to Codex')
+                  const sending = controlStep
+                  controlRequest = sendIntent(confirmed.intent).then(() => {
+                    if (controlStep !== sending) return
+                    const message = confirmed.intent.kind === 'update' ? 'Saved for later turns' : confirmed.intent.kind === 'interrupt' ? 'Interrupt requested' : 'Response sent'
+                    controlStep = notice('Codex control', confirmed.scope, message)
+                  }).catch(() => {
+                    if (controlStep === sending) controlStep = notice('Codex control', confirmed.scope, 'Check in Codex')
+                  }).finally(() => { controlRequest = undefined; wake() })
+                  drawDue = 0
+                  continue
+                }
+              }
+            }
             const alert = pendingAlert && now - lastAlert >= 1200 ? pendingAlert : undefined
             const refresh = now >= drawDue
-            if (refresh || (!waitingForBar && (alert || JSON.stringify(elements) !== lastFrame))) {
+            if (refresh || (!waitingForBar && (alert || step !== drawnStep || JSON.stringify(elements) !== lastFrame))) {
               const drawOptions = { refresh, blink: alert && (settings.lights || !alert.chatId) ? alertColors[alert.kind] : undefined }
               if (refresh) drawDue = now + redrawInterval
               try {
@@ -263,6 +417,7 @@ async function main() {
                 waitingForBar = !await bar.draw(elements, drawOptions)
               }
               if (waitingForBar) drawDue = now + 3000
+              drawnStep = waitingForBar ? undefined : step
               lastFrame = JSON.stringify(elements)
               if (!waitingForBar && alert) {
                 if (pendingAlert === alert) pendingAlert = undefined
@@ -276,12 +431,15 @@ async function main() {
             await bar.clear()
             lastFrame = ''
             pendingAlert = undefined
+            drawnStep = undefined
           }
         } catch (error) {
           const message = (error as Error).message
           if (message !== lastError) console.error(`BUSY Bar unavailable: ${message}`)
           lastError = message
           waitingForBar = true
+          drawnStep = undefined
+          hold = undefined
           drawDue = Date.now() + 3000
         }
         const nextAlert = pendingAlert && !waitingForBar ? lastAlert + 1200 : Infinity
@@ -291,7 +449,7 @@ async function main() {
     } finally {
       stop()
       await bar.clear().catch(() => undefined)
-      await Promise.allSettled([input, quotaRequest, preferenceWrite, motionRequest, audioRequest])
+      await Promise.allSettled([input, quotaRequest, preferenceWrite, motionRequest, audioRequest, controlRun, transportRequest, controlRequest])
     }
   } finally {
     process.removeListener('SIGINT', stop)

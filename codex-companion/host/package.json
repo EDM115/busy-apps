@@ -1,6 +1,6 @@
 {
   "name": "@edm115/codex-companion",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "engines": { "node": ">=24" },
@@ -13,10 +13,12 @@
     "hooks": "node src/permission.ts --config"
   },
   "dependencies": {
-    "protobufjs": "8.8.1"
+    "protobufjs": "8.8.1",
+    "ws": "8.23.1"
   },
   "devDependencies": {
     "@types/node": "24.19.4",
+    "@types/ws": "8.18.2",
     "typescript": "6.0.3"
   }
 }

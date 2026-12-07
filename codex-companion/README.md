@@ -1,5 +1,5 @@
 # Codex Companion for BUSY Bar
-Codex activity, usage, and context for the BUSY Bar. The first release is a read-only USB dashboard for local Codex CLI and ChatGPT Desktop chats.
+Codex activity, usage, and context for the BUSY Bar. The USB dashboard observes local Codex CLI and ChatGPT Desktop chats. An opt-in connection to a shared Codex App Server adds controls for chats it owns.
 
 ## Run the dashboard
 Connect the Bar by USB, select **APPS**, and use Node.js 24 or newer. A signed-in `codex` on `PATH` supplies current account quota. The app also watches local rollout files under `CODEX_HOME` or `~/.codex` for chat activity, context samples, settings, and a fallback quota snapshot. ChatGPT Desktop can use the monitor while its local chats are writing to that same Codex home. [BUSY HTTP API](https://docs.busy.app/bar/dev/http-api), [Codex App Server](https://learn.chatgpt.com/docs/app-server)
@@ -12,25 +12,56 @@ npm start
 
 The dashboard defaults to `http://10.0.4.20`. Use `npm start -- --no-sound` to mute this run, `npm start -- --device http://OTHER_ADDRESS` for a different local endpoint, or `npm start -- --preview` to inspect current observations from the terminal. Stop with `Ctrl+C` to release the display. The app yields to an active BUSY or CUSTOM timer and clears its own overlay when it observes the selector leave APPS.
 
+## Control a shared Codex chat
+
+Start the shared server, then open a CLI chat on it. Run the companion from the repository root in another terminal. Use the same `CODEX_HOME` for both clients.
+
+```sh
+codex app-server daemon start
+codex --remote unix://
+```
+
+```sh
+npm --prefix codex-companion/host start -- --control unix://
+```
+
+`--control` also accepts `unix:///absolute/path.sock` or a numeric loopback WebSocket such as `ws://127.0.0.1:8765` for a locally hosted server. The companion checks that the selected chat is already loaded on that server. A new chat becomes selectable after its first turn starts writing a rollout. The installed ChatGPT Desktop build uses a private App Server connection and remains available in observer mode. [App Server transports](https://learn.chatgpt.com/docs/app-server), [Loaded-thread replay in Codex 0.174.0](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server/src/request_processors/thread_lifecycle.rs#L1340-L1378)
+
+Connect the Bar by USB. If the companion has yet to see the mode selector, move it away from **APPS** and back. On Overview, **Start** opens requests for the selected chat. Turn the wheel to review each page of the action, then hold **Start** for about one second and release when the last page says **Hold START**. **Back** leaves the review. The hold is checked on the Bar and host clocks so a tap from the Bar’s HTTP input API cannot confirm a Codex action.
+
+![Approval review on both displays with Hold START as the final action](screenshots/codex-control.png)
+
+| Action | Available from the Bar |
+| --- | --- |
+| Shell and network approval | Allow once, deny, or cancel the turn where the server offers that decision. The review shows the command and directory, or the network destination |
+| File-change or permission request | Deny, or grant a reviewable network-only permission for the current turn. Review diffs, filesystem grants, and persistent policy changes in Codex |
+| Questions | Pick from the offered choices for every question, then review and send the answers together. Answer free-text and secret questions in Codex |
+| Model, thinking level, and speed | On **Settings → Start**, choose from the selected model’s advertised options. Changes apply to later turns |
+| Interrupt | On **Overview → Start → Stop turn**, review and confirm the current turn |
+
+You can still answer in the original client. Once that request resolves, the companion drops the pending review. Changing chats or losing the connection also invalidates a staged confirmation. [App Server approvals and user input](https://learn.chatgpt.com/docs/app-server#approvals)
+
 ## Controls
 
 | Physical control | Action |
 | --- | --- |
-| Rotate the wheel | Cycle through Overview → Usage → Context → Chats → Settings. In a menu, move between options. In selection mode, choose a chat or quota window |
-| Press the wheel (**OK**) | Change or run the highlighted menu option. On Usage or Chats, toggle selection mode |
-| Press **Back** | Close the menu or leave selection mode. In page navigation, return to Overview |
-| Press **Start** | Open or close the current page’s menu |
+| Rotate the wheel | Cycle through Overview → Usage → Context → Chats → Agents → Settings. In a menu, move among options. In a review, turn one step to read the next page |
+| Press the wheel (**OK**) | Use the secondary shortcut to choose chats, quota windows, or agents, or select a highlighted menu option |
+| Press **Back** | Close a review or menu, or cancel a chat or quota selection. In page navigation, return to Overview |
+| Press **Start** | Open the page menu or pending requests, select the highlighted option, or confirm a chat or quota selection |
+| Hold **Start** and release | Send a Codex action from its final review page |
 | Move the mode selector | Select **APPS** to show the dashboard or another position to release the display to the Bar |
 
 When choosing a quota window or chat, the front shows `>` beside the reset time or project name. Menu preferences are saved in `busy-bar-settings.json` under `CODEX_HOME` or `~/.codex`.
 
 | Start menu | Options |
 | --- | --- |
-| Overview | Show activity, the model, or numeric usage under the status. Toggle the background |
+| Overview | Show activity, the model, or numeric usage under the status. Toggle the background. With shared control enabled, review requests or interrupt the current turn |
 | Usage | Choose a quota window, switch the front between local time and time left, or refresh quota immediately |
 | Context | Switch the front token counts between compact and exact |
-| Chats | Choose a chat or sort the list by recent activity or project name |
-| Settings | Toggle sounds, lights, text scrolling, or the background. Choose a test cue and press **OK** on **Play cue** to audition its sound and light |
+| Chats | Choose a chat, jump to the next waiting chat, or sort by recent activity or project name |
+| Agents | Browse the selected chat’s delegated agents |
+| Settings | Toggle sounds, lights, text scrolling, or the background. Select **Play cue** to audition a sound and light combination. With shared control enabled, choose Codex settings for later turns |
 
 ![Settings Start menu with the Ended test cue selected above Play cue](screenshots/start-menu.png)
 
@@ -67,7 +98,7 @@ These are the activity labels you can see on the front display.
 
 Working and Tool use horizontal particles. Standard is blue, Fast is faster and teal, and Ultrafast is fastest and violet. The dashboard uses the tier reported by Codex and falls back to Standard when the tier is unknown. Question uses amber rain, Approval uses red rain, and Ended has a still background. The original patterns take inspiration from the BUSY timer and the Claude plugin’s ambient animations. [BUSY animation format](https://docs.busy.app/bar/dev/firmware/file-formats), [Claude plugin display layout](https://github.com/nicoSWD/busybar-claude#display-layout), [Codex speed modes](https://learn.chatgpt.com/docs/agent-configuration/speed)
 
-The selected chat’s transitions have distinct sounds and status light colors. Both are on by default and can be toggled separately in **Settings → Start**. The firmware controls the blink cadence and the Bar’s volume setting controls playback volume.
+The selected chat’s transitions and newly observed questions or approvals in other chats can trigger sound and lights. Both are on by default and can be toggled separately in **Settings → Start**. The firmware controls the blink cadence and the Bar’s volume setting controls playback volume.
 
 | Event | Light | Sound |
 | --- | --- | --- |
@@ -93,15 +124,21 @@ Both bars fill as the selected chat uses its context window. The front shows the
 
 ### Chats
 
-![Chats in selection mode with web-tools selected on both displays as chat two of four](screenshots/chats.png)
+![Chats in selection mode with one running and one waiting chat shown on the rear](screenshots/chats.png)
 
-The front shows the selected project and its position in the recent chat list. The rear shows up to four projects and their activity, with `>` marking the selected chat. Press **OK**, rotate to choose, then press **OK** or **Back**. Overview, Context, and Settings follow that selection.
+0.1.0 sampled the 24 most recently written root chats and kept the selected chat by ID. The front and notification cues followed only that selection. The dashboard now counts running and waiting chats on the rear of Overview and Chats, keeps the selected chat as other chats become active, and offers **Start → Next waiting**. The rear lists four projects per screen. Recent activity in a delegated agent can move an older parent into the latest 24. Finishing a turn in another chat leaves the selection and its display unchanged.
+
+### Agents
+
+![Agents page with two active and four observed agents, including a nested researcher](screenshots/agents.png)
+
+The front shows the active-to-observed count for the selected chat. Use **OK** and the wheel to browse agent names. The rear shows running, waiting, ended, stopped, error, or older observations and the current tool where reported. Nested agents appear as `parent/child`. Internal Guardian reviews stay out of the delegated agent count. Progress comes from observed lifecycle and tool events. [Codex 0.174.0 rollout event policy](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/rollout/src/policy.rs#L135-L176)
 
 ### Settings
 
 ![Settings for the selected chat with model, reasoning effort, service tier, approval policy, reviewer, permissions, and mode](screenshots/settings.png)
 
-The front shows the model and reasoning effort. The rear also shows the service tier, approval policy and reviewer, permissions, and collaboration mode as reported by Codex. Change these settings in Codex.
+The front shows the model and reasoning effort. The rear also shows the service tier, approval policy and reviewer, permissions, and collaboration mode as reported by Codex. On a shared chat, press **Start** to change the model, thinking level, or speed for later turns.
 
 ### Browser preview
 Run `npm run stream` from `host/` and open [127.0.0.1:8787](http://127.0.0.1:8787) to see both screens. You can run it alongside `npm start`. The preview shows whatever the Bar is currently displaying, and closes its stream while the browser tab is hidden. Use `npm run stream -- --port 8791` for a different local port.
@@ -111,19 +148,25 @@ The preview draws at the browser’s frame cadence up to 60 fps. Firmware 1.5.1 
 ### Optional animation and approval signals
 Overview has a built-in still frame of the Codex logo. To prepare your GIF, install FFmpeg and uv, then run `npm run logo -- path/to/logo.gif` from `host/`. The command crops the shared transparent border, sizes the artwork to fit the full 16-pixel height, and uses the firmware 1.5.1 converter to make a 60 fps loop and a single-frame `idle` section in `assets/logo.anim`. You can also pass your own `.anim` up to 16×16 pixels with `npm start -- --logo path/to/logo.anim`. The built-in frame covers animation upload failures and files without an `idle` section. Keep local artwork in the ignored assets directory unless you have distribution rights. [BUSY animation format](https://docs.busy.app/bar/dev/firmware/file-formats)
 
-For approval alerts in local Codex clients, run `npm run -s hooks` from `host/` and merge the printed entries into your existing `hooks.json` in `CODEX_HOME`. Preserve your other handlers. Review and trust the new handlers in Desktop **Settings → Hooks** or CLI `/hooks`. The optional observer records a temporary pending flag and turn ID. When Overview shows **Approval**, it directs you to answer in Codex. [Codex hooks](https://learn.chatgpt.com/docs/hooks)
+For approval alerts in local Codex clients, run `npm run -s hooks` from `host/` and merge the printed entries into your existing `hooks.json` in `CODEX_HOME`. Preserve your other handlers. Review and trust the new handlers in Desktop **Settings → Hooks** or CLI `/hooks`. The optional observer records a temporary pending flag and turn ID. **Open Codex** on Overview means the companion is observing an action that can be handled in the owning client. [Codex hooks](https://learn.chatgpt.com/docs/hooks)
 
 Run `npm test` and `npm run typecheck` from `host/` to verify local changes.
 
 ### Verified platforms
-The physical Bar on firmware 1.5.1 rendered all five pages over USB. A live test captured turns of the wheel in both directions and physical presses of OK, Back, and Start. The selector yielded to the Bar’s Settings screen and restored the dashboard on returning to APPS. Native Windows USB hardware still needs checking.
+The physical Bar on firmware 1.5.1 rendered all six pages over USB. Initial hardware checks captured the physical wheel, OK, Back, and Start. The latest USB test exercised Start and Back in every menu and confirmed a saved setting. The selector yielded to the Bar’s Settings screen and restored the dashboard on returning to APPS. Native Windows USB hardware still needs checking.
 
-Codex CLI 0.174.0 on macOS discovered and ran the approval observer in an isolated Codex home with a local model fixture. The installed ChatGPT Desktop also ran the trusted observer for a live shell approval request in the current chat. The physical Bar showed **Approval**, and the hook cleared after the request was denied in Desktop.
+Codex CLI 0.174.0 on macOS discovered and ran the approval observer in an isolated Codex home with a local model fixture. The installed ChatGPT Desktop also ran the trusted observer for a live shell approval request in the current chat. The physical Bar showed **Approval**, and the hook cleared after the request was denied in Desktop. An isolated real App Server with a local model fixture and simulated Bar input verified one-time shell approval, cancellation, file-change denial, a finite answer, and a model change. The same test kept the request pending through ordinary taps. The hardware menu tests and simulated hold tests were run independently.
 
 On Windows 11 ARM64, a portable Node runtime passed the tests and typecheck. The smoke test ran the `.cmd` launch path against a Codex fixture, executed the generated hook command from a directory with spaces, parsed a Windows rollout path, and drew and cleared the weekly-only dashboard against a local HTTP device fixture.
 
-## Feasibility notes
-Research updated 6 December 2026. The notes below also cover possible releases after the USB dashboard.
+## Remaining work
+
+- **Desktop control.** The installed app owns its chats over private stdio. A supported shared endpoint or a relay that starts with the owning client is the next integration. A trusted `PermissionRequest` hook could give standalone Desktop a separate approval path. [Codex hooks](https://learn.chatgpt.com/docs/hooks)
+- **Broader actions.** Message composition, queueing, steering, free-text replies, diff review, and persistent policy edits need their own interaction. The active root’s Agents page shows status and tool progress. Answering a child’s own prompt still needs that child’s owning client.
+- **Distribution and hardware.** Test the shared workflow on native Windows hardware and test the deliberate Start hold with an operator on a physical Bar. An installable BUSY app and authenticated LAN controls remain separate work.
+
+## Original feasibility notes
+These research notes from 6 December 2026 cover the observer and possible future releases. The shared-chat setup and verification above describe the current implementation.
 
 ## Verdict
 The companion is feasible on stock firmware 1.5.1. A TypeScript host process can monitor local Codex CLI and ChatGPT Desktop chats and turn the Bar into a controller for chats on a Codex App Server the companion can reach. Start with a USB host widget to validate the display and controls on this Mac, then add an installable BUSY JS app if you want to launch it from the APPS menu or distribute it through the catalog. Both can use the same host state and Codex adapters. [BUSY HTTP API](https://docs.busy.app/bar/dev/http-api), [BUSY JS apps](https://docs.busy.app/bar/dev/js-apps), [Codex App Server](https://learn.chatgpt.com/docs/app-server)
@@ -178,4 +221,4 @@ Keep the root README as the app index. The proposed `codex-companion/host/` cont
 ## Local checks behind this assessment
 Read-only checks on `10.0.4.20` returned transport `usb`, firmware `1.5.1` and API `27.16.0`. A passive `/api/status/ws` subscription yielded binary frames. The firmware source establishes the input event format. Physical button timing and visual playback still need hardware testing. Both screen endpoints declared `image/bmp` and returned base64 pixels. Curl successfully read and decoded 3,456 bytes from the front and 6,400 bytes from the back. Node 26 `fetch` reported a response length mismatch during the screen check, so exercise the selected capture client as part of hardware testing. [BUSY screen-capture note](https://raw.githubusercontent.com/busy-app/agents/main/start.md)
 
-The installed CLI reports `0.174.0`. ChatGPT Desktop reports `26.1201.41126` and bundles `0.174.0-alpha.17`. I generated the CLI's protocol bindings with its experimental surface enabled. On an isolated server, client B found the chat created by client A, changed its reasoning effort for future turns, and client A received `thread/settings/updated`. Resuming that just-created chat before any rollout existed returned “no rollout found”, so discovery and subscription should account for fresh chats. The test sent no model turns. The USB dashboard has since read the signed-in account's quota and rendered the weekly-only layout on the connected Bar. Question and approval decisions and current Desktop attachment for chat control still require end-to-end verification.
+The installed CLI reports `0.174.0`. ChatGPT Desktop reports `26.1201.41126` and bundles `0.174.0-alpha.17`. The generated bindings with experimental fields enabled were used to check the wire contract. An initial isolated test found that a second client could change the settings of the owning server’s chat, and that resuming a new chat before its first rollout existed returned “no rollout found”. The USB dashboard has also read the signed-in account's quota and rendered the weekly-only layout on the connected Bar.

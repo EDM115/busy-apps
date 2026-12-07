@@ -11,7 +11,7 @@ const displayPath = '/api/display/draw'
 // Input fields from the BUSY Bar state stream schema. Other fields are skipped by the decoder
 const schema = protobuf.parse(`
   syntax = "proto3";
-  message State { repeated Update updates = 2; }
+  message State { uint64 timestamp = 1; repeated Update updates = 2; }
   message Update { Input input = 11; }
   message Input {
     oneof event {
@@ -26,16 +26,27 @@ const schema = protobuf.parse(`
 `).root.lookupType('State')
 
 type WireInput = { buttonEvent?: { button: number, action: number }, switchEvent?: { position: number }, encoderEvent?: { delta: number } }
-export type BarInput = { type: 'wheel', delta: number } | { type: 'button', key: 'ok' | 'back' | 'start' } | { type: 'mode', position: number }
+export type BarInput = { type: 'wheel', delta: number } | { type: 'button', key: 'ok' | 'back' } | { type: 'start', edge: 'press' | 'release', at: number } | { type: 'mode', position: number }
+
+type TimedInput = { at: number, receivedAt: number }
+
+export function heldStart(press: TimedInput, release: TimedInput): boolean {
+  const deviceDuration = release.at - press.at
+  const hostDuration = release.receivedAt - press.receivedAt
+  // The HTTP input endpoint toggles both edges together; require a hold on both clocks
+  return Number.isSafeInteger(press.at) && Number.isSafeInteger(release.at) && press.at > 0 && deviceDuration >= 700 && deviceDuration <= 8000 && hostDuration >= 650 && hostDuration <= 8500
+}
 
 export function decodeInputs(frame: Uint8Array): BarInput[] {
-  const { updates } = schema.decode(frame) as unknown as { updates: { input?: WireInput }[] }
+  const { timestamp, updates } = schema.decode(frame) as unknown as { timestamp: unknown, updates: { input?: WireInput }[] }
   const input: BarInput[] = []
   for (const { input: event } of updates) {
     if (event?.encoderEvent?.delta) input.push({ type: 'wheel', delta: event.encoderEvent.delta })
     else if (event?.switchEvent) input.push({ type: 'mode', position: event.switchEvent.position })
-    else if (event?.buttonEvent?.action === 1) {
-      const key = (['ok', 'back', 'start'] as const)[event.buttonEvent.button]
+    else if (event?.buttonEvent?.button === 2 && (event.buttonEvent.action === 0 || event.buttonEvent.action === 1)) {
+      input.push({ type: 'start', edge: event.buttonEvent.action === 0 ? 'press' : 'release', at: Number(timestamp) })
+    } else if (event?.buttonEvent?.action === 1) {
+      const key = (['ok', 'back'] as const)[event.buttonEvent.button]
       if (key) input.push({ type: 'button', key })
     }
   }
@@ -49,6 +60,11 @@ export class BusyBar {
   #ownsDisplay = false
   #assetFiles?: Promise<Map<string, number>>
   constructor(base: URL) { this.#base = base }
+
+  async isUSB(): Promise<boolean> {
+    const result = await this.#request('/api/transport', 'GET')
+    return result.ok && JSON.parse(result.body)?.type === 'usb'
+  }
 
   #request(path: string | URL, method: 'GET' | 'POST' | 'DELETE', body?: string | Uint8Array) {
     const url = new URL(path, this.#base)

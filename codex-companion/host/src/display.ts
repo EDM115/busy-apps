@@ -1,9 +1,11 @@
+import type { LiveSettings } from './app-server.ts'
+import type { ControlPanel } from './control.ts'
 import { motionFor, motionX } from './motion.ts'
 import { defaultPreferences, pageMenu, type Preferences } from './preferences.ts'
 import { chatStatus, type Chat, type ChatStatus } from './sessions.ts'
 import type { QuotaSample, QuotaWindow } from './usage.ts'
 
-export const pages = ['Overview', 'Usage', 'Context', 'Chats', 'Settings'] as const
+export const pages = ['Overview', 'Usage', 'Context', 'Chats', 'Agents', 'Settings'] as const
 export type Page = typeof pages[number]
 type Screen = 'front' | 'back'
 type TextStyle = 'tiny' | 'small' | 'normal' | 'bold'
@@ -122,10 +124,26 @@ function contextUse(chat: Chat | undefined) {
   if (chat?.context) return Math.round(100 * Math.min(1, chat.context.used / chat.context.capacity))
 }
 
+export function isRunning(status: ChatStatus) {
+  return status === 'Working' || status === 'Tool'
+}
+
+export function needsAttention(status: ChatStatus) {
+  return status === 'Question' || status === 'Approval'
+}
+
+export function groupStatus(chat: Chat, now: number): ChatStatus {
+  const own = chatStatus(chat, now)
+  if (needsAttention(own)) return own
+  const agents = chat.agents?.map(agent => chatStatus(agent, now)) ?? []
+  return agents.find(needsAttention) ?? (isRunning(own) ? own : agents.find(isRunning) ?? own)
+}
+
 export type Dashboard = {
   page: Page
   focus?: boolean
   selected?: Chat
+  chatCandidateId?: string
   chats: readonly Chat[]
   quota?: QuotaSample
   quotaOffset: number
@@ -133,15 +151,21 @@ export type Dashboard = {
   motion?: string
   preferences?: Preferences
   menuIndex?: number
+  agentIndex?: number
   testCue?: string
   controlsOnline?: boolean
+  controlConfigured?: boolean
+  control?: ControlPanel
+  liveSettings?: LiveSettings
+  liveRequests?: number
+  liveAttention?: 'Approval' | 'Question'
   now: number
 }
 
 export function render(view: Dashboard): Element[] {
   const { page, selected: chat, quota, now } = view
   const preferences = view.preferences ?? defaultPreferences
-  const status = chat ? chatStatus(chat, now) : 'Idle'
+  const status = view.liveAttention ?? (chat ? chatStatus(chat, now) : 'Idle')
   const used = contextUse(chat)
   const windows = quota?.rows ?? []
   const selectedWindow = windows[view.quotaOffset] ?? windows[0]
@@ -149,9 +173,9 @@ export function render(view: Dashboard): Element[] {
   function label(...args: Parameters<typeof text>) {
     elements.push({ ...text(...args), ...(preferences.scroll ? marquee : {}) })
   }
-  const active = status === 'Working' || status === 'Tool'
-  const respond = status === 'Approval' || status === 'Question'
-  const motion = preferences.motion && view.motion && motionFor(status, chat?.tier)
+  const active = isRunning(status)
+  const respond = needsAttention(status)
+  const motion = !view.control && preferences.motion && view.motion && motionFor(status, chat?.tier)
   if (motion && view.motion) {
     elements.push({ id: 'front.motion', display: 'front', x: motionX, y: 0, align: 'top_left', type: 'animation', path: view.motion, section: motion, loop: true, timeout, z_index: 1 })
   }
@@ -173,23 +197,35 @@ export function render(view: Dashboard): Element[] {
   }
 
   const menuOpen = view.menuIndex !== undefined
-  label('back.title', 'back', 4, 3, menuOpen ? `${page} menu` : page === 'Overview' ? 'Codex' : page, 110, 'bold')
+  label('back.title', 'back', 4, 3, view.control?.title ?? (menuOpen ? `${page} menu` : page === 'Overview' ? 'Codex' : page), 110, 'bold')
   elements.push(rect('back.rule', 'back', 4, 17, 142, 1, dim))
   function line(index: number, value: string, color = white) {
     label(`back.line.${index}`, 'back', 4, 22 + index * 10, value, 142, 'small', color)
   }
+  if (view.control) {
+    front(view.control.title, view.control.front)
+    view.control.lines.slice(0, 4).forEach((value, row) => { if (value) line(row, value) })
+    line(4, view.control.footer, gray)
+    return elements
+  }
   if (view.menuIndex !== undefined) {
-    const items = pageMenu(page, preferences, view.testCue)
+    const items = pageMenu(page, preferences, view.testCue, view.controlConfigured ?? false)
     const index = Math.min(view.menuIndex, items.length - 1)
     const selected = items[index]
     const start = Math.floor(index / 4) * 4
-    front(selected.label, selected.value ?? 'OK: select')
+    front(selected.label, selected.value ?? 'Start: select')
     items.slice(start, start + 4).forEach(({ label: name, value }, row) => {
       const active = row + start === index
       line(row, `${active ? '> ' : ''}${name}${value ? ` / ${value}` : ''}`, active ? white : gray)
     })
-    line(4, 'OK: select / Back: exit', gray)
+    line(4, 'Start: select / Back: exit', gray)
     return elements
+  }
+  const statuses = view.chats.map(item => item.id === chat?.id && view.liveAttention ? view.liveAttention : groupStatus(item, now))
+  const running = statuses.filter(isRunning).length
+  const waiting = statuses.filter(needsAttention).length
+  if ((page === 'Overview' || page === 'Chats') && (running || waiting)) {
+    label('back.chat-counts', 'back', 146, 6, `${running} run / ${waiting} wait`, 75, 'tiny', gray, 'top_right')
   }
   switch (page) {
     case 'Overview': {
@@ -198,7 +234,8 @@ export function render(view: Dashboard): Element[] {
       const usage = windows.slice(0, 2).map(row => `${quotaLabel(row)} ${Math.floor(row.remaining)}%`)
       if (windows.length < 2 && used !== undefined) usage.push(`Ctx ${used}%`)
       const activity = active ? tool || model || 'Turn in progress' : chat ? age(chat.activityAt, now) : 'No local chats'
-      const detail = respond ? 'Open Codex' : preferences.overview === 'Model' ? model || 'No model' : preferences.overview === 'Usage' ? usage.join(' / ') || 'No quota yet' : activity
+      const requestHint = view.liveRequests ? 'Start: requests' : 'Open Codex'
+      const detail = respond ? requestHint : preferences.overview === 'Model' ? model || 'No model' : preferences.overview === 'Usage' ? usage.join(' / ') || 'No quota yet' : activity
       front(status, detail, undefined, statusColors[status], usage.length ? 42 : 53)
       if (windows[0]) meter(elements, 'front.first', 'front', 62, 1, 3, windows[0].remaining, 'remaining', 14)
       if (windows[1]) meter(elements, 'front.second', 'front', 67, 1, 3, windows[1].remaining, 'remaining', 14)
@@ -207,9 +244,10 @@ export function render(view: Dashboard): Element[] {
       if (chat) {
         line(1, chat.step && status !== 'Stale' ? `${status} / ${chat.step}` : status)
         if (chat.model) line(2, [chat.model, chat.effort].filter(Boolean).join(' / '), gray)
-        line(3, `Activity ${age(chat.activityAt, now).toLowerCase()}`, gray)
+        const agents = chat.agents ?? []
+        line(3, agents.length ? `Agents ${agents.filter(agent => isRunning(chatStatus(agent, now))).length}/${agents.length}` : `Activity ${age(chat.activityAt, now).toLowerCase()}`, gray)
       }
-      if (respond) line(4, 'Respond in Codex', gray)
+      if (respond) line(4, view.liveRequests ? 'Start: requests' : 'Respond in Codex', gray)
       else line(4, view.controlsOnline === false ? 'Reconnecting controls' : 'Wheel: pages', gray)
       break
     }
@@ -233,7 +271,7 @@ export function render(view: Dashboard): Element[] {
         label(`quota.${index}.reset`, 'back', 4, y + 13, time ? `Reset ${time}` : 'Reset time unavailable', 142, 'tiny', gray)
       })
       const stale = now - (quota?.at ?? 0) > 5 * 60_000
-      label('back.footer', 'back', 4, 71, stale ? `Last seen ${age(quota?.at ?? 0, now)}` : windows.length > 1 ? view.focus ? 'Wheel: quota / OK: done' : 'OK: choose quota' : 'Start: quota menu', 142, 'tiny', gray)
+      label('back.footer', 'back', 4, 71, stale ? `Last seen ${age(quota?.at ?? 0, now)}` : windows.length > 1 ? view.focus ? 'Wheel: quota / Start: done' : 'OK: choose quota' : 'Start: quota menu', 142, 'tiny', gray)
       break
     }
     case 'Context':
@@ -251,22 +289,43 @@ export function render(view: Dashboard): Element[] {
       }
       break
     case 'Chats': {
-      const index = view.chats.findIndex(item => item.id === chat?.id)
-      front(page, chat ? `${view.focus ? '> ' : ''}${chat.project}` : 'No local chats', index >= 0 ? `${index + 1}/${view.chats.length}` : undefined)
+      const target = view.chats.find(item => item.id === view.chatCandidateId) ?? chat
+      const index = view.chats.findIndex(item => item.id === target?.id)
+      front(page, target ? `${view.focus ? '> ' : ''}${target.project}` : 'No local chats', index >= 0 ? `${index + 1}/${view.chats.length}` : undefined)
       const start = Math.floor(Math.max(0, index) / 4) * 4
-      view.chats.slice(start, start + 4).forEach((item, row) => line(row, `${item.id === chat?.id ? '>' : ' '} ${item.project} / ${chatStatus(item, now)}`, item.id === chat?.id ? white : gray))
+      view.chats.slice(start, start + 4).forEach((item, row) => line(row, `${item.id === target?.id ? '>' : ' '} ${item.project} / ${statuses[start + row]}`, item.id === target?.id ? white : gray))
       if (!view.chats.length) line(0, 'No local chats yet')
-      line(4, view.focus ? 'Wheel: choose / OK: done' : 'OK: choose chat', gray)
+      line(4, view.focus ? 'Wheel: choose / Start: done' : 'OK: choose chat', gray)
       break
     }
-    case 'Settings':
-      front(page, chat?.model ?? 'No model', chat?.effort)
-      line(0, chat?.model ?? 'Model unavailable')
-      line(1, `Effort ${chat?.effort ?? '-'}  Tier ${chat?.tier ?? '-'}`, gray)
+    case 'Agents': {
+      const agents = chat?.agents ?? []
+      const index = Math.min(Math.max(0, view.agentIndex ?? 0), Math.max(agents.length - 1, 0))
+      const agent = agents[index]
+      const inProgress = agents.filter(item => { const status = chatStatus(item, now); return isRunning(status) || needsAttention(status) }).length
+      front(page, agent ? `${view.focus ? '> ' : ''}${agent.name}` : 'No agents seen', `${inProgress}/${agents.length}`)
+      const start = Math.floor(index / 4) * 4
+      agents.slice(start, start + 4).forEach((item, row) => {
+        const selected = row + start === index
+        const status = chatStatus(item, now)
+        line(row, `${selected ? '> ' : ''}${item.name} / ${status}${item.step && isRunning(status) ? ` / ${item.step}` : ''}`, selected ? white : gray)
+      })
+      if (!agent) line(0, chat ? 'No delegated agents observed' : 'Select a chat first', gray)
+      line(4, view.focus ? 'Wheel: browse / Start: done' : `${inProgress} active / ${agents.length} observed`, gray)
+      break
+    }
+    case 'Settings': {
+      const model = view.liveSettings?.model ?? chat?.model
+      const effort = view.liveSettings ? view.liveSettings.effort : chat?.effort
+      const tier = view.liveSettings ? view.liveSettings.serviceTier ?? 'default' : chat?.tier
+      front(page, model ?? 'No model', effort)
+      line(0, model ?? 'Model unavailable')
+      line(1, `Effort ${effort ?? '-'}  Tier ${tier ?? '-'}`, gray)
       line(2, `Approval ${chat?.approval ?? '-'}  ${chat?.reviewer ?? '-'}`, gray)
       line(3, `Permissions ${chat?.permissions ?? '-'}`, gray)
       line(4, `Mode ${chat?.mode ?? '-'}`, gray)
       break
+    }
   }
   return elements
 }
