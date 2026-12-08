@@ -26,6 +26,9 @@ test('an approval only offers one-time decisions actually available for a review
   assert.equal(panelFor(approval).front, 'Cancel turn')
   assert.equal(panelFor(scrollControl(approval, 1)).front, 'Allow once')
   assert.equal(panelFor(scrollControl(approval, 2)).front, 'Open Codex')
+  const requests = [pending(command, params), { ...pending(command, params), id: 9 }]
+  assert(!panelFor(requestSteps({ requests }, 'Fixture', Date.now())).lines.includes('No live requests'))
+  assert.equal(panelFor(requestSteps({ requests: [] }, 'Fixture', Date.now())).front, 'No live requests')
 })
 
 test('finite questions keep the original option labels and hand off secret or free-text questions', () => {
@@ -72,7 +75,12 @@ test('multi-question review keeps every explicit answer and submits only after t
 test('changing model reviews any incompatible effort or speed reset', () => {
   const settings = { model: 'old', effort: 'ultra', serviceTier: 'priority' }
   const model = { id: 'new', label: 'New', efforts: ['medium'], defaultEffort: 'medium', tiers: [] }
-  const step = advanceControl(settingsSteps('model', { id: 'thread', settings, models: [model], requests: [] }, 'Fixture'))
+  const choices = settingsSteps('model', { id: 'thread', settings, models: [model], requests: [] }, 'Fixture')
+  assert(choices.kind === 'choose')
+  assert.equal(choices.choices[choices.index].label, 'old')
+  assert(choices.choices[choices.index].unchanged)
+  assert.equal(scrollControl(choices, -1), choices)
+  const step = advanceControl(scrollControl(choices, 1))
   assert(step.kind === 'review')
   assert.deepEqual(step.intent, { kind: 'update', id: 'thread', expected: settings, patch: { model: 'new', effort: 'medium', serviceTier: null } })
   assert(step.lines.some(line => line.includes('Speed: model default')))

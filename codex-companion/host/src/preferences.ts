@@ -9,27 +9,32 @@ const options = {
   reset: ['Local time', 'Time left'],
   counts: ['Compact', 'Exact'],
   order: ['Recent', 'Name'],
-  motion: [true, false],
-  scroll: [true, false],
-  sound: [true, false],
-  lights: [true, false],
+  motion: [false, true],
+  scroll: [false, true],
+  statusEffect: ['Scramble', 'Color sweep', 'Soft settle', 'Pixel reveal'],
+  statusPill: ['Off', 'Flowing sheen', 'Soft glow', 'Traveling rim'],
+  endedSweep: [false, true],
+  sound: [false, true],
+  lights: [false, true],
 } as const
 
 export type PreferenceKey = keyof typeof options
 export type Preferences = { [K in PreferenceKey]: (typeof options)[K][number] }
 export const defaultPreferences: Preferences = {
   overview: 'Activity', reset: 'Local time', counts: 'Compact', order: 'Recent',
-  motion: true, scroll: true, sound: true, lights: true,
+  motion: true, scroll: true, statusEffect: 'Scramble', statusPill: 'Off', endedSweep: false, sound: true, lights: true,
 }
 
 export function isPreference(key: string): key is PreferenceKey {
   return Object.hasOwn(options, key)
 }
 
-export function nextPreference(prefs: Preferences, key: PreferenceKey): Preferences {
-  const choices: readonly (string | boolean)[] = options[key]
-  const value = choices[(choices.indexOf(prefs[key]) + 1) % choices.length]
-  return { ...prefs, [key]: value }
+function preferenceLabel(value: string | boolean) {
+  return typeof value === 'boolean' ? value ? 'On' : 'Off' : value
+}
+
+export function preferenceChoices(prefs: Preferences, key: PreferenceKey) {
+  return options[key].map(value => ({ label: preferenceLabel(value), selected: prefs[key] === value, preferences: { ...prefs, [key]: value } }))
 }
 
 export async function readPreferences(path: string): Promise<Preferences> {
@@ -59,14 +64,14 @@ const menuKeys = {
   Context: ['counts'],
   Chats: ['chooseChat', 'order', 'nextWaiting'],
   Agents: ['chooseAgent'],
-  Settings: ['model', 'effort', 'serviceTier', 'sound', 'lights', 'scroll', 'motion', 'nextCue', 'playCue'],
+  Settings: ['model', 'effort', 'serviceTier', 'sound', 'lights', 'scroll', 'statusEffect', 'statusPill', 'endedSweep', 'motion', 'chooseCue', 'playCue'],
 } as const satisfies Record<Page, readonly MenuAction[]>
 
-type MenuAction = PreferenceKey | 'chooseQuota' | 'refreshQuota' | 'chooseChat' | 'chooseAgent' | 'nextWaiting' | 'nextCue' | 'playCue' | 'requests' | 'interrupt' | 'model' | 'effort' | 'serviceTier'
+type MenuAction = PreferenceKey | 'chooseQuota' | 'refreshQuota' | 'chooseChat' | 'chooseAgent' | 'nextWaiting' | 'chooseCue' | 'playCue' | 'requests' | 'interrupt' | 'model' | 'effort' | 'serviceTier'
 const labels: Record<MenuAction, string> = {
   overview: 'Home detail', reset: 'Reset display', counts: 'Token counts', order: 'Chat order',
-  motion: 'Background', scroll: 'Text scroll', sound: 'Sounds', lights: 'Status lights',
-  chooseQuota: 'Choose quota', refreshQuota: 'Refresh quota', chooseChat: 'Choose chat', nextCue: 'Test cue', playCue: 'Play cue',
+  motion: 'Background', scroll: 'Text scroll', statusEffect: 'Status effect', statusPill: 'Status pill', endedSweep: 'Ended sweep', sound: 'Sounds', lights: 'Status lights',
+  chooseQuota: 'Choose quota', refreshQuota: 'Refresh quota', chooseChat: 'Choose chat', chooseCue: 'Test cue', playCue: 'Play cue',
   chooseAgent: 'Choose agent', nextWaiting: 'Next waiting', requests: 'Requests', interrupt: 'Stop turn',
   model: 'Codex model', effort: 'Thinking level', serviceTier: 'Speed tier',
 }
@@ -75,8 +80,8 @@ export type ControlMode = 'none' | 'desktop' | 'shared'
 
 export function pageMenu(page: Page, preferences: Preferences, cue: string = 'Question', controlMode: ControlMode = 'none') {
   return menuKeys[page].map(action => {
-    const current = isPreference(action) ? preferences[action] : action === 'nextCue' ? cue : undefined
-    const value = typeof current === 'boolean' ? current ? 'On' : 'Off' : current
+    const current = isPreference(action) ? preferences[action] : action === 'chooseCue' ? cue : undefined
+    const value = current === undefined ? undefined : preferenceLabel(current)
     return { action, label: labels[action], value }
   }).filter(({ action }) => {
     if (action === 'requests') return controlMode !== 'none'

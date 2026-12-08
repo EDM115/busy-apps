@@ -1,3 +1,4 @@
+import { encodeAnimation } from './animation.ts'
 import type { ChatStatus } from './sessions.ts'
 
 type RGB = readonly [number, number, number]
@@ -42,62 +43,10 @@ function framePixels(profile: typeof profiles[Motion], frame: number): Uint32Arr
   return pixels
 }
 
-function encodeFrame(pixels: Uint32Array): Buffer {
-  const runs: number[] = []
-  for (let start = 0; start < pixels.length;) {
-    const pixel = pixels[start]
-    let end = start + 1
-    while (end < pixels.length && end - start < 127 && pixels[end] === pixel) end++
-    runs.push(end - start, pixel & 0xff, (pixel >> 8) & 0xff, pixel >> 16)
-    start = end
-  }
-  // The sparse frames use BGR RLE runs with a fully white mask, so every frame is independent
-  const header = Buffer.alloc(5)
-  header[0] = 0x11
-  header.writeUInt16LE(runs.length, 3)
-  return Buffer.concat([header, Buffer.from(runs)])
-}
-
 export function motionAnimation(): Buffer {
-  const frames: Buffer[] = []
-  const sections: Buffer[] = []
-  const animationHeader = Buffer.alloc(34)
-  const namedProfiles = Object.entries(profiles)
-  const names = ['default', ...namedProfiles.map(([name]) => name)]
-  const sectionsSize = names.reduce((size, name) => size + 12 + name.length + 1, 0)
-  const frameStart = animationHeader.length + sectionsSize
-  let frameBytes = 0
-  let largestPayload = 0
-
-  function section(name: string, start: number, end: number, offset: number) {
-    const bytes = Buffer.alloc(12 + name.length + 1)
-    bytes.writeUInt32LE(start, 0)
-    bytes.writeUInt32LE(end, 4)
-    bytes.writeUInt32LE(offset, 8)
-    bytes.write(name, 12, 'ascii')
-    return bytes
-  }
-
-  for (const [name, profile] of namedProfiles) {
-    sections.push(section(name, frames.length, frames.length + profile.frames - 1, frameStart + frameBytes))
-    for (let i = 0; i < profile.frames; i++) {
-      const frame = encodeFrame(framePixels(profile, i))
-      frames.push(frame)
-      frameBytes += frame.length
-      largestPayload = Math.max(largestPayload, frame.length - 5)
-    }
-  }
-
-  // The firmware requires a default section, even when the caller uses a named section
-  sections.unshift(section('default', 0, frames.length - 1, frameStart))
-  animationHeader.write('bicycle1')
-  animationHeader[9] = width
-  animationHeader[10] = height
-  animationHeader.writeUInt16LE(largestPayload, 14)
-  animationHeader[16] = fps
-  animationHeader.writeUInt32LE(sectionsSize, 18)
-  animationHeader.writeUInt32LE(frameBytes, 22)
-  animationHeader.writeUInt32LE(sections.length, 26)
-  animationHeader.writeUInt32LE(frames.length, 30)
-  return Buffer.concat([animationHeader, ...sections, ...frames])
+  const sections = Object.entries(profiles).map(([name, profile]) => ({
+    name,
+    frames: Array.from({ length: profile.frames }, (_, index) => framePixels(profile, index)),
+  }))
+  return encodeAnimation({ width, height, fps, sections })
 }

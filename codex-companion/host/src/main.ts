@@ -5,22 +5,33 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { AppServer } from './app-server.ts'
 import { BusyBar, heldStart, startHoldDuration, startHoldHostLimit, type BarInput } from './busy.ts'
+import { chatLabel, createChatPicker } from './chat-picker.ts'
 import { readAccountQuota, type AccountQuota } from './codex.ts'
-import { advanceControl, canSubmit, interruptSteps, notice, panelFor, requestSteps, scrollControl, settingsSteps, type ControlStep, type Intent } from './control.ts'
+import { advanceControl, canSubmit, interruptSteps, moveSelection, notice, panelFor, requestSteps, scrollControl, settingsSteps, type ControlStep, type Intent } from './control.ts'
 import { DesktopControl } from './desktop-control.ts'
 import { defaultDevice, deviceOptions } from './device.ts'
-import { groupStatus, needsAttention, pages, render, type Dashboard } from './display.ts'
+import { dashboardStatus, groupStatus, needsAttention, pages, render, statusColors, type Dashboard } from './display.ts'
 import { alertColors, alerts, alertSound, isAlert, type Alert } from './feedback.ts'
 import { createFrontTransition } from './front-transition.ts'
+import { createListViewport } from './list-viewport.ts'
 import { readLogoInfo } from './logo.ts'
 import { createMeterTransition } from './meter-transition.ts'
 import { motionAnimation } from './motion.ts'
 import { showPermission } from './permission.ts'
-import { defaultPreferences, isPreference, nextPreference, pageMenu, readPreferences, writePreferences } from './preferences.ts'
-import { chatStatus, createSessionScanner, type Chat, type ChatStatus } from './sessions.ts'
+import { defaultPreferences, isPreference, pageMenu, preferenceChoices, readPreferences, writePreferences } from './preferences.ts'
+import { createSessionScanner, type Chat, type ChatStatus } from './sessions.ts'
+import { createEndedSweep, statusPillAnimation, type StatusPill } from './status-pill.ts'
 import type { QuotaSample } from './usage.ts'
 
-const defaultLogo = new URL('../assets/logo.anim', import.meta.url)
+const localLogo = new URL('../assets/logo.anim', import.meta.url)
+const bundledLogo = new URL('../assets/codex-home-hero.anim', import.meta.url)
+
+async function optionalLogo(path: URL): Promise<Buffer | undefined> {
+  try { return await readFile(path) }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+  }
+}
 
 function currentQuota(chats: Chat[], accountQuota: AccountQuota | undefined): QuotaSample | undefined {
   if (accountQuota && Date.now() - accountQuota.at < 5 * 60_000) return accountQuota
@@ -42,7 +53,7 @@ async function main() {
   --token-file PATH    Read the BUSY Bar Wi-Fi API password from a private file
   --wifi-control      Enable Codex actions over authenticated Wi-Fi on a trusted LAN
   --control TARGET     Use desktop, unix://, or a numeric loopback WebSocket
-  --logo FILE     A BUSY .anim logo up to 16x16 pixels, defaults to assets/logo.anim
+  --logo FILE     A BUSY .anim logo up to 16x16 pixels, defaults to the bundled animation
   --sound / --no-sound   Override the saved sound setting for this run
   --preview       Print the current dashboard summary without connecting to a Bar
   -h, --help      Show these options`)
@@ -61,7 +72,7 @@ async function main() {
       const [scanned, quota] = await Promise.all([scan(), readAccountQuota(signal).catch(() => undefined)])
       const now = Date.now()
       const chats = await Promise.all(scanned.map(chat => showPermission(chat, now)))
-      console.table(chats.map(chat => ({ project: chat.project, client: chat.client, status: groupStatus(chat, now), agents: chat.agents?.length ?? 0, model: chat.model, effort: chat.effort, contextUsed: chat.context?.used, contextCapacity: chat.context?.capacity })))
+      console.table(chats.map(chat => ({ chat: chatLabel(chat), project: chat.project, client: chat.client, status: groupStatus(chat, now), agents: chat.agents?.length ?? 0, model: chat.model, effort: chat.effort, contextUsed: chat.context?.used, contextCapacity: chat.context?.capacity })))
       console.table(currentQuota(chats, quota)?.rows.map(row => ({ window: row.label, remaining: `${Math.floor(row.remaining)}%`, resets: row.resetsAt ? new Date(row.resetsAt * 1000).toLocaleString() : 'Unavailable' })) ?? [])
       return
     }
@@ -69,10 +80,7 @@ async function main() {
     const { url, token } = await deviceOptions(values.device, values['token-file'])
     if (values['wifi-control'] && !token) throw new Error('Wi-Fi controls require --token-file')
     const bar = new BusyBar(url, token)
-    const logoBytes = await readFile(values.logo ?? defaultLogo).catch((error: NodeJS.ErrnoException) => {
-      if (error.code === 'ENOENT' && !values.logo) return undefined
-      throw error
-    })
+    const logoBytes = values.logo === undefined ? await optionalLogo(localLogo) ?? await optionalLogo(bundledLogo) : await readFile(values.logo)
     const animation = logoBytes && { bytes: Uint8Array.from(logoBytes), ...readLogoInfo(logoBytes) }
     const preferencePath = join(codexHome, 'busy-bar-settings.json')
     let preferences = await readPreferences(preferencePath).catch(error => {
@@ -105,9 +113,10 @@ async function main() {
     let agentIndex = 0
     let pageIndex = 0
     let focus = false
-    let chatCandidateId: string | undefined
     let quotaCandidate = 0
+    let agentCandidate = 0
     let menuIndex: number | undefined
+    let localChoice: { labels: string[], index: number, confirm: (index: number) => void, direct?: boolean } | undefined
     let testCueIndex = 0
     let quotaOffset = 0
     let mode: number | undefined
@@ -121,42 +130,59 @@ async function main() {
     let motionData: Buffer | undefined
     let motionRequest: Promise<void> | undefined
     let motionRetryAt = 0
+    let pill: { style: StatusPill, path: string } | undefined
+    let pillRequest: Promise<void> | undefined
+    let pillRetry: { style: StatusPill, at: number } | undefined
     let audioRequest: Promise<void> = Promise.resolve()
     let pendingAlert: { kind: Alert, chatId?: string } | undefined
     let waitingForBar = false
     let drawDue = 0
     let controlStep: ControlStep | undefined
+    const controlParents: ControlStep[] = []
     let drawnStep: ControlStep | undefined
     let hold: { step: ControlStep, at: number, receivedAt: number } | undefined
     let submission: { step: Extract<ControlStep, { kind: 'review' }>, receivedAt: number } | undefined
     let controlRequest: Promise<void> | undefined
     const frontTransition = createFrontTransition()
+    const chatPicker = createChatPicker()
+    const endedSweep = createEndedSweep()
+    const listViewport = createListViewport()
     const meterTransition = createMeterTransition()
     const canDraw = () => mode === undefined || mode === 3
     const canControl = () => Boolean(control?.connected && controlsOnline && trustedTransport && mode === 3 && !waitingForBar)
     const cycle = (index: number, delta: number, length: number) => ((index + delta) % length + length) % length
-    const visibleChats = () => preferences.order === 'Name' ? chats.toSorted((a, b) => a.project.localeCompare(b.project, 'en')) : chats
+    const visibleChats = () => preferences.order === 'Name' ? chats.toSorted((a, b) => chatLabel(a).localeCompare(chatLabel(b), 'en')) : chats
     const selectedChat = () => chats.find(chat => chat.id === selectedId)
     const menuFor = (page: typeof pages[number]) => pageMenu(page, currentPreferences(), alerts[testCueIndex], controlMode)
 
     function openPicker(page: typeof pages[number]) {
-      focus = page === 'Chats' ? chats.length > 0 : page === 'Agents' ? Boolean(selectedChat()?.agents?.length) : Boolean(currentQuota(chats, quota)?.rows.length)
-      chatCandidateId = selectedId
+      focus = page === 'Chats' ? chatPicker.begin(chats, selectedChat()) : page === 'Agents' ? Boolean(selectedChat()?.agents?.length) : Boolean(currentQuota(chats, quota)?.rows.length)
       quotaCandidate = quotaOffset
+      agentCandidate = agentIndex
+      return focus
     }
 
     function finishPicker(page: typeof pages[number], confirm: boolean) {
-      if (confirm && page === 'Chats' && chats.some(chat => chat.id === chatCandidateId)) selectChat(chatCandidateId)
+      if (page === 'Chats') {
+        if (!confirm) focus = chatPicker.back()
+        else {
+          const chosen = chatPicker.choose(visibleChats(), selectedChat())
+          if (chosen) { selectChat(chosen); focus = false }
+        }
+        return
+      }
       if (confirm && page === 'Usage' && quotaCandidate < (currentQuota(chats, quota)?.rows.length ?? 0)) quotaOffset = quotaCandidate
+      if (confirm && page === 'Agents' && agentCandidate < (selectedChat()?.agents?.length ?? 0)) agentIndex = agentCandidate
       focus = false
-      chatCandidateId = undefined
     }
 
     function selectChat(id?: string) {
       if (id === selectedId) return
       selectedId = id
       agentIndex = 0
+      agentCandidate = 0
       controlStep = undefined
+      controlParents.length = 0
       hold = undefined
       control?.select(id)
     }
@@ -164,7 +190,7 @@ async function main() {
     function openControl(action: 'requests' | 'interrupt' | 'model' | 'effort' | 'serviceTier') {
       const selected = selectedChat()
       const live = control?.get(selected?.id)
-      const scope = selected ? `${selected.project} #${selected.id.slice(-6)}` : 'No chat selected'
+      const scope = selected ? `${chatLabel(selected)} #${selected.id.slice(-6)}` : 'No chat selected'
       if (!live || !canControl()) {
         const detail = !control?.connected ? (controlMode === 'desktop' ? 'Launch with BUSY bridge' : 'Connect shared Codex') : !live ? 'Select an attached chat' : !trustedTransport ? 'Use USB or trusted Wi-Fi' : mode !== 3 ? 'Switch out, then to APPS' : 'Return to the dashboard'
         controlStep = notice('Codex control', scope, detail)
@@ -195,28 +221,34 @@ async function main() {
       }
     }
 
-    function activateMenu(page: typeof pages[number], index: number) {
+    function activateMenu(page: typeof pages[number], index: number, direct = false) {
       const current = currentPreferences()
-      const action = menuFor(page)[index].action
+      const { action } = menuFor(page)[index]
       if (isPreference(action)) {
-        preferences = nextPreference(action === 'sound' ? current : preferences, action)
-        if (action === 'sound') soundOverride = undefined
-        const snapshot = preferences
-        preferenceWrite = preferenceWrite.then(() => writePreferences(preferencePath, snapshot)).catch(error => console.error(`BUSY settings were not saved: ${error.message}`))
+        const choices = preferenceChoices(action === 'sound' ? current : preferences, action)
+        localChoice = {
+          labels: choices.map(choice => choice.label), index: choices.findIndex(choice => choice.selected), direct,
+          confirm: choice => {
+            preferences = choices[choice].preferences
+            if (action === 'sound') soundOverride = undefined
+            const snapshot = preferences
+            preferenceWrite = preferenceWrite.then(() => writePreferences(preferencePath, snapshot)).catch(error => console.error(`BUSY settings were not saved: ${error.message}`))
+          },
+        }
       } else if (action === 'refreshQuota') {
         refreshQuota()
         menuIndex = undefined
       } else if (action === 'chooseQuota' || action === 'chooseChat' || action === 'chooseAgent') {
         openPicker(page)
-        menuIndex = undefined
       } else if (action === 'nextWaiting') {
         const ordered = visibleChats()
         const index = ordered.findIndex(chat => chat.id === selectedId)
         const next = [...ordered.slice(index + 1), ...ordered.slice(0, index + 1)].find(chat => needsAttention(groupStatus(chat, Date.now())))
         if (next) selectChat(next.id)
         menuIndex = undefined
-      } else if (action === 'nextCue') testCueIndex = cycle(testCueIndex, 1, alerts.length)
-      else if (action === 'playCue') pendingAlert = { kind: alerts[testCueIndex] }
+      } else if (action === 'chooseCue') {
+        localChoice = { labels: [...alerts], index: testCueIndex, confirm: choice => { testCueIndex = choice } }
+      } else if (action === 'playCue') pendingAlert = { kind: alerts[testCueIndex] }
       else openControl(action)
     }
 
@@ -233,9 +265,11 @@ async function main() {
         if (mode === event.position) return
         mode = event.position
         focus = false
-        chatCandidateId = undefined
+        chatPicker.reset()
         menuIndex = undefined
+        localChoice = undefined
         controlStep = undefined
+        controlParents.length = 0
         hold = undefined
         submission = undefined
         drawDue = 0
@@ -253,43 +287,55 @@ async function main() {
       }
       if (controlStep) {
         if (controlRequest) return
-        if (event.type === 'button' && event.key === 'back') controlStep = undefined
+        if (event.type === 'button' && event.key === 'back') {
+          controlStep = controlStep.kind === 'review' && controlStep.page > 0 ? scrollControl(controlStep, -1) : controlParents.pop()
+        } else if (event.type === 'wheel') controlStep = scrollControl(controlStep, event.delta)
         else if (controlStep === drawnStep) {
-          if (event.type === 'wheel') controlStep = scrollControl(controlStep, event.delta)
-          else if (controlStep.kind === 'review' && canSubmit(controlStep)) {
+          if (controlStep.kind === 'review' && canSubmit(controlStep)) {
             const release = event.type === 'start' ? { at: event.at, receivedAt: performance.now() } : undefined
             if (release && hold?.step === controlStep && heldStart(hold, release) && canControl()) submission = { step: controlStep, receivedAt: release.receivedAt }
-          } else controlStep = advanceControl(controlStep)
+          } else if (controlStep.kind === 'notice' || (controlStep.kind === 'choose' && controlStep.choices[controlStep.index].unchanged)) controlStep = controlParents.pop()
+          else {
+            const next = advanceControl(controlStep)
+            if (controlStep.kind === 'choose' && next !== controlStep) controlParents.push(controlStep)
+            controlStep = next
+          }
         }
         hold = undefined
         wake()
         return
       }
-      if (menuIndex !== undefined) {
-        if (event.type === 'wheel') menuIndex = cycle(menuIndex, event.delta, menuFor(page).length)
+      if (localChoice) {
+        if (event.type === 'wheel') localChoice.index = moveSelection(localChoice.index, event.delta, localChoice.labels.length)
+        else {
+          if (event.type === 'start' || event.key === 'ok') localChoice.confirm(localChoice.index)
+          if (localChoice.direct) menuIndex = undefined
+          localChoice = undefined
+        }
+      } else if (!focus && menuIndex !== undefined) {
+        if (event.type === 'wheel') menuIndex = moveSelection(menuIndex, event.delta, menuFor(page).length)
         else if (event.type === 'start' || event.key === 'ok') activateMenu(page, menuIndex)
         else menuIndex = undefined
       } else if (event.type === 'wheel') {
         if (focus && page === 'Chats') {
-          const ordered = visibleChats()
-          if (ordered.length) {
-            const index = Math.max(0, ordered.findIndex(chat => chat.id === chatCandidateId))
-            chatCandidateId = ordered[cycle(index, event.delta, ordered.length)].id
-          }
+          chatPicker.move(visibleChats(), event.delta)
         } else if (focus && page === 'Usage') {
           const length = currentQuota(chats, quota)?.rows.length ?? 0
-          if (length) quotaCandidate = cycle(quotaCandidate, event.delta, length)
+          if (length) quotaCandidate = moveSelection(quotaCandidate, event.delta, length)
         } else if (focus && page === 'Agents') {
           const length = selectedChat()?.agents?.length ?? 0
-          if (length) agentIndex = cycle(agentIndex, event.delta, length)
+          if (length) agentCandidate = moveSelection(agentCandidate, event.delta, length)
         } else pageIndex = cycle(pageIndex, event.delta, pages.length)
       } else if (event.type === 'start') {
         if (focus) finishPicker(page, true)
         else if (page === 'Overview' && canControl() && control?.get(selectedId)?.requests.some(request => request.expiresAt > Date.now())) openControl('requests')
-        else menuIndex = 0
-      } else if (event.key === 'ok' && ((page === 'Chats' && chats.length) || (page === 'Agents' && selectedChat()?.agents?.length) || (page === 'Usage' && currentQuota(chats, quota)?.rows.length))) {
+        else if (!(page === 'Chats' || page === 'Agents' || page === 'Usage') || !openPicker(page)) {
+          menuIndex = 0
+          if (page === 'Context') activateMenu(page, menuIndex, true)
+        }
+      } else if (event.key === 'ok') {
         if (focus) finishPicker(page, true)
-        else openPicker(page)
+        else menuIndex = 0
       } else if (event.key === 'back') {
         if (focus) finishPicker(page, false)
         else pageIndex = 0
@@ -304,8 +350,13 @@ async function main() {
       hold = undefined
       submission = undefined
       controlStep = undefined
+      controlParents.length = 0
+      menuIndex = undefined
+      localChoice = undefined
       focus = false
-      chatCandidateId = undefined
+      chatPicker.reset()
+      listViewport.reset()
+      endedSweep.reset()
       if (online) {
         mode = undefined
         if (control) transportRequest = bar.controlTransport(values['wifi-control'] === true).then(value => {
@@ -319,6 +370,8 @@ async function main() {
         logoFailed = false
         motion = undefined
         motionRetryAt = 0
+        pill = undefined
+        pillRetry = undefined
         drawDue = 0
       }
       wake()
@@ -389,11 +442,25 @@ async function main() {
               }).finally(() => { motionRequest = undefined })
             }
             const settings = currentPreferences()
+            const wantedPill = settings.statusPill !== 'Off' || settings.endedSweep ? settings.statusPill : undefined
+            if (wantedPill !== undefined && pill?.style !== wantedPill && !pillRequest && (pillRetry?.style !== wantedPill || now >= pillRetry.at)) {
+              const generation = transportGeneration
+              pillRequest = bar.upload(statusPillAnimation(wantedPill), 'status-pill').then(path => {
+                if (generation === transportGeneration) pill = { style: wantedPill, path }
+              }).catch(error => {
+                if (generation !== transportGeneration) return
+                pillRetry = { style: wantedPill, at: Date.now() + 30_000 }
+                console.error(`BUSY status pill unavailable: ${error.message}`)
+              }).finally(() => { pillRequest = undefined; wake() })
+            }
             if (controlStep?.kind === 'review' && !currentIntent(controlStep.intent)) {
               controlStep = notice('Codex control', controlStep.scope, 'Request or chat changed')
+              controlParents.length = 0
               hold = undefined
-            } else if (controlStep?.kind === 'choose' && (!live || !canControl())) {
-              controlStep = notice('Codex control', controlStep.scope, 'Connection changed')
+            } else if (controlStep?.kind === 'choose' && (!live || !canControl() || controlStep.settings && controlStep.settings !== sharedControl?.get(selectedId)?.settings)) {
+              const detail = live && canControl() ? 'Settings changed' : 'Connection changed'
+              controlStep = notice('Codex control', controlStep.scope, detail)
+              controlParents.length = 0
               hold = undefined
             }
             const step = controlStep
@@ -405,13 +472,29 @@ async function main() {
             }
             const liveAttention = requests.some(item => item.method !== 'item/tool/requestUserInput') ? 'Approval' : requests.length ? 'Question' : undefined
             const page = pages[pageIndex]
-            const view: Dashboard = { page, focus, selected, chatCandidateId: focus && page === 'Chats' ? chatCandidateId : undefined, chats: visibleChats(), quota: snapshot, quotaOffset: focus && page === 'Usage' ? quotaCandidate : quotaOffset, logo, motion, preferences: settings, menuIndex, agentIndex, testCue: alerts[testCueIndex], controlsOnline, controlMode, control: step && panelFor(step, holdFeedback), liveRequests: canControl() ? requests.length : 0, liveAttention, liveTool: desktopControl?.activeTool, liveSettings: sharedControl?.get(selectedId)?.settings, now }
-            const animate = selected && page === 'Overview' && menuIndex === undefined && !step && !liveAttention && !needsAttention(chatStatus(selected, now))
+            const setting = step?.kind === 'choose' && step.settings ? step : undefined
+            const menuEdit = setting ? { value: setting.choices[setting.index].label, previous: setting.index > 0, next: setting.index < setting.choices.length - 1 }
+              : localChoice ? { value: localChoice.labels[localChoice.index], previous: localChoice.index > 0, next: localChoice.index < localChoice.labels.length - 1 } : undefined
+            const ordered = visibleChats()
+            const view: Dashboard = {
+              page, focus, selected, chatPicker: focus && page === 'Chats' ? chatPicker.view(ordered) : undefined, chats: ordered,
+              quota: snapshot, quotaOffset: focus && page === 'Usage' ? quotaCandidate : quotaOffset, logo, motion, preferences: settings,
+              pill: wantedPill !== undefined && pill?.style === wantedPill ? pill.path : undefined,
+              menuIndex: focus ? undefined : menuIndex, menuEdit, agentIndex: focus && page === 'Agents' ? agentCandidate : agentIndex,
+              testCue: alerts[testCueIndex], controlsOnline, controlMode, control: step && !setting ? panelFor(step, holdFeedback) : undefined,
+              liveRequests: canControl() ? requests.length : 0, liveAttention, liveTool: desktopControl?.activeTool, liveSettings: sharedControl?.get(selectedId)?.settings, now,
+            }
             const paintAt = Date.now()
-            const meters = meterTransition.update(view, paintAt)
-            const animated = frontTransition.update(meters.elements, animate ? selected.id : undefined, paintAt)
+            const status = dashboardStatus(view)
+            const passive = !focus && menuIndex === undefined && !step
+            const animationScope = passive ? `${page}:${selected?.id ?? ''}` : undefined
+            const sweepUntil = endedSweep.update(selected?.id, status, paintAt, Boolean(settings.endedSweep && view.pill && passive && page === 'Overview' && !waitingForBar))
+            view.sweep = sweepUntil !== undefined
+            const list = listViewport.update(paintAt, resolve => meterTransition.update(view, paintAt, resolve))
+            const meters = list.result
+            const animated = frontTransition.update(meters.elements, animationScope, paintAt, page === 'Overview' ? settings.statusEffect : null, statusColors[status])
             let elements = animated.elements
-            nextTransition = Math.min(meters.nextAt, animated.nextAt)
+            nextTransition = Math.min(meters.nextAt, animated.nextAt, list.nextAt, sweepUntil ?? Infinity)
             if (submission) {
               const { step: confirmed, receivedAt } = submission
               submission = undefined
@@ -420,6 +503,7 @@ async function main() {
                 // Recheck the visible review, connection, and owning thread after the device confirms the draw
                 if (!signal.aborted && confirmed === controlStep && canControl() && currentIntent(confirmed.intent) && performance.now() - receivedAt < 5000) {
                   controlStep = notice('Codex control', confirmed.scope, 'Sending to Codex')
+                  controlParents.length = 0
                   const sending = controlStep
                   controlRequest = sendIntent(confirmed.intent).then(() => {
                     if (controlStep !== sending) return
@@ -429,6 +513,7 @@ async function main() {
                       setTimeout(() => {
                         if (signal.aborted || controlStep !== acknowledged) return
                         controlStep = undefined
+                        menuIndex = undefined
                         pageIndex = 0
                         wake()
                       }, 1200).unref()
@@ -453,10 +538,13 @@ async function main() {
                 logoFailed = true
                 motion = undefined
                 motionRetryAt = now + 30_000
+                pill = undefined
+                if (wantedPill !== undefined) pillRetry = { style: wantedPill, at: now + 30_000 }
                 console.error(`BUSY cannot display the animations: ${(error as Error).message}`)
                 frontTransition.reset()
+                endedSweep.reset()
                 meterTransition.reset()
-                elements = render({ ...view, logo: undefined, motion: undefined })
+                elements = render({ ...view, logo: undefined, motion: undefined, pill: undefined })
                 waitingForBar = !await bar.draw(elements, drawOptions)
               }
               drawDue = waitingForBar ? Date.now() + 3000 : bar.nextDrawAt
@@ -473,6 +561,8 @@ async function main() {
           } else {
             await bar.clear()
             frontTransition.reset()
+            endedSweep.reset()
+            listViewport.reset()
             meterTransition.reset()
             lastFrame = ''
             pendingAlert = undefined
@@ -484,6 +574,7 @@ async function main() {
           lastError = message
           waitingForBar = true
           frontTransition.reset()
+          endedSweep.reset()
           meterTransition.reset()
           drawnStep = undefined
           hold = undefined
@@ -496,7 +587,7 @@ async function main() {
     } finally {
       stop()
       await bar.clear().catch(() => undefined)
-      await Promise.allSettled([input, quotaRequest, preferenceWrite, motionRequest, audioRequest, controlRun, transportRequest, controlRequest])
+      await Promise.allSettled([input, quotaRequest, preferenceWrite, motionRequest, pillRequest, audioRequest, controlRun, transportRequest, controlRequest])
     }
   } finally {
     process.removeListener('SIGINT', stop)

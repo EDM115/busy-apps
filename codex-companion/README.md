@@ -1,6 +1,15 @@
 # Codex Companion for BUSY Bar
 Codex activity, usage, and context for the BUSY Bar over USB or Wi-Fi. On macOS, the companion can answer approvals and multiple-choice questions in regular Codex Desktop chats. A shared Codex App Server also supports controls for its CLI chats.
 
+| On the Bar | What you can see or do |
+| --- | --- |
+| [Overview](#overview) | Follow the selected chat, see its current tool and model, check for requests, or see when it finished |
+| [Usage](#usage) and [Context](#context) | Browse quota windows and reset times, or see how much of a chat’s context is in use |
+| [Chats](#chats) and [Agents](#agents) | Browse named chats by project and see delegated agent activity |
+| [Settings](#settings) | Pick front-display effects and alert cues, or edit the Codex model, thinking level, and speed on a shared server |
+| [Codex controls](#control-a-shared-codex-chat) | Answer multiple-choice questions, review approvals, and stop a shared-server turn |
+| [Browser preview](#browser-preview) | Watch both screens live and switch the front between LEDs and raw pixels |
+
 ## Run the dashboard
 Connect the Bar by USB, select **APPS**, and use Node.js 24 or newer. A signed-in `codex` on `PATH` supplies account quota. The companion reads local Codex CLI and Desktop activity from `CODEX_HOME` or `~/.codex`. [BUSY HTTP API](https://docs.busy.app/bar/dev/http-api)
 
@@ -55,6 +64,8 @@ npm --prefix codex-companion/host start -- --control unix://
 
 ![Approval review on both displays with Hold START as the final action](screenshots/codex-control.png)
 
+[See the request, review, hold, and acknowledgement screens](screenshots/control-flow.png) · [See shared-server settings and stop-turn review](screenshots/shared-controls.png)
+
 | Action | Available from the Bar |
 | --- | --- |
 | Shell and network approval | Allow once, deny, or cancel the turn where the server offers that decision. The review shows the command and directory, or the network destination |
@@ -69,43 +80,110 @@ You can still answer in the original client. Once that request resolves, the com
 
 | Physical control | Action |
 | --- | --- |
-| Rotate the wheel | Cycle through Overview → Usage → Context → Chats → Agents → Settings. In a menu, move among options. In a review, turn one step to read the next page |
-| Press the wheel (**OK**) | Use the secondary shortcut to choose chats, quota windows, or agents, or select a highlighted menu option |
-| Press **Back** | Close a review or menu, or cancel a chat or quota selection. In page navigation, return to Overview |
-| Press **Start** | Open the page menu or pending requests, select the highlighted option, or confirm a chat or quota selection |
+| Rotate the wheel | Cycle through dashboard pages. In menus, move the row highlight or change the highlighted value. In a review, move one page per turn |
+| Press **Start** | Enter the current pane’s main action. Pick a quota window, chat, or agent, edit the Context display, or open pending Overview requests or settings. Inside an interaction, select or confirm |
+| Press the wheel (**OK**) | Open the current pane’s options. Inside a menu or picker, select or confirm |
+| Press **Back** | Go back one level, discard an edit, or return to Overview from a dashboard page |
 | Hold **Start** and release | Send a Codex action from its final review page |
 | Move the mode selector | Select **APPS** to show the dashboard or another position to release the display to the Bar |
 
-When choosing a quota window or chat, the front shows `>` beside the reset time or project name. Menu preferences are saved in `busy-bar-settings.json` under `CODEX_HOME` or `~/.codex`.
+The strip along the bottom of the rear display marks the active dashboard pane. Inside a menu or picker, a full-width highlight marks the selected row. Chats, projects, agents, and other long lists scroll vertically as the highlight reaches the edge. The scrollbar shows where you are in the list. When you edit a setting, only its value is highlighted. The surrounding rows dim and the arrows show which directions have more values. **Start** or **OK** confirms, and **Back** restores the original value. Menus and pickers stop at their ends. The dashboard pages wrap around. Preferences are saved in `busy-bar-settings.json` under `CODEX_HOME` or `~/.codex`.
 
-| Start menu | Options |
+![Rear pane strip, vertical picker scrolling, and a highlighted setting value](screenshots/navigation.gif)
+
+```mermaid
+flowchart LR
+    APPS["APPS mode"] -->|First launch| Overview
+    Overview <-->|Wheel| Usage
+    Usage <-->|Wheel| Context
+    Context <-->|Wheel| Chats
+    Chats <-->|Wheel| Agents
+    Agents <-->|Wheel| Settings
+    Settings <-->|Wheel wraps| Overview
+```
+
+```mermaid
+flowchart TD
+    Page["Dashboard pane · wheel moves between panes"] -->|OK| Menu["Pane options · wheel highlights rows"]
+    Page -->|"Start in Overview or Settings"| Menu
+    Page -->|"Start in Overview with a live request"| Request["Requests"]
+    Menu -->|Back| Page
+    Menu -->|"Start or OK on a setting"| Value["Same menu · wheel changes the highlighted value"]
+    Value -->|"Start or OK · apply, or Back · discard"| Menu
+    Value -->|"Shared Codex setting · Start or OK"| Review["Review before saving to Codex"]
+    Menu -->|"Choose quota, chat, or agent"| Picker["Picker · wheel highlights vertical rows"]
+    Menu -->|"Refresh quota or Next waiting"| Page
+    Page -->|"Start in Usage, Chats, or Agents"| Shortcut["Pane picker · wheel highlights"]
+    Page -->|"Start in Context"| DirectEdit["Token count format · wheel changes value"]
+    Picker -->|"Start or OK · apply"| Menu
+    Picker -->|"Back · discard highlight"| Menu
+    Shortcut -->|"Last choice · apply, or Back from first level"| Page
+    DirectEdit -->|"Start or OK · apply, or Back · cancel"| Page
+    Page -->|"Back · dashboard navigation"| Home["Overview"]
+```
+
+```mermaid
+flowchart TD
+    Entry["Menu action or Start on Overview with a live request"] --> Choices["Request or setting choices · wheel highlights"]
+    Entry -->|"Stop turn, or an action ready to review"| Review
+    Choices -->|"Start or OK · more choices"| Choices
+    Choices -->|"Start or OK · last choice"| Review["Review · wheel to read pages"]
+    Review -->|"Wheel, Start, or OK advances"| Final["Final review page · Hold START"]
+    Review -->|"Back · previous page or choice"| Previous["Previous page, choice, or menu"]
+    Final -->|"Back · previous page or choice"| Previous
+    Final -->|"Hold Start until Release"| Release["Release START"]
+    Release -->|"Release within the hold window"| Ack["Codex acknowledges"]
+    Release -->|"Hold expires"| Final
+    Ack -->|"After a reply"| Overview
+    Ack -->|"After an interrupt or setting change · Back"| Menu["Page menu"]
+```
+
+| Pane options | Available actions |
 | --- | --- |
 | Overview | Show activity, the model, or numeric usage under the status. Toggle the background. When controls are connected, review requests. Shared control also offers turn interruption |
 | Usage | Choose a quota window, switch the front between local time and time left, or refresh quota immediately |
 | Context | Switch the front token counts between compact and exact |
-| Chats | Choose a chat, jump to the next waiting chat, or sort by recent activity or project name |
+| Chats | Choose Projects or Projectless, browse named chats, jump to the next waiting chat, or sort by recency or chat title |
 | Agents | Browse the selected chat’s delegated agents |
-| Settings | Toggle sounds, lights, text scrolling, or the background. Select **Play cue** to audition a sound and light combination. With shared control enabled, choose Codex settings for later turns |
+| Settings | Choose sounds, lights, text scrolling, the status effect, the status pill, the Ended sweep, or the background. Pick a **Test cue**, then select **Play cue** to audition it. With shared control enabled, choose Codex settings for later turns |
 
-![Settings Start menu with the Ended test cue selected above Play cue](screenshots/start-menu.png)
+![Settings menu with the Test cue value highlighted for editing](screenshots/start-menu.png)
+
+[See the options available on all six panes](screenshots/pane-options.png)
 
 ## Screen guide
 
-These are captures from a BUSY Bar running firmware 1.5.1 with sample chats and quota values. Each pair shows the color front display on the left and the monochrome rear display on the right. The symbols at the far right of the rear display are the Bar’s system indicators. The Codex logo appears on every page. The optional animation loops during **Working** and **Tool** and holds on its still frame in other states, including **Ended**. Text that exceeds its allotted width scrolls on the Bar.
+These are captures from a BUSY Bar running firmware 1.5.1 with synthetic chats, requests, and quota values. Paired captures show the color front on the left and the monochrome rear on the right. The symbols at the far right of the rear are the Bar’s system indicators. The bundled Codex logo appears on every page. It loops during **Working** and **Tool** and uses its still frame in the other states.
 
 ### Overview
 
-![Ended with the still Codex logo, activity age, two vertical meters, and chat details on the rear](screenshots/overview-ended.png)
+![Ended with a dated chat, still Codex logo, status pill, and two vertical meters](screenshots/overview-ended.png)
 
-The front shows the status and current tool, model and effort, or time since activity. Model labels look like `6.2-sol·xhigh`. Use **Start → Home detail** to show the model or numeric usage. Questions and approvals show **Start: requests** when the Bar can answer them and **Open Codex** otherwise. The vertical meters show remaining quota, with context used as the second meter when a second quota window is unavailable. The rear shows the project, status, tool activity and full model name.
+The front shows the status and current tool, model and effort, or time since activity. Model labels look like `6.2-sol·xhigh`. Use **Start → Home detail** to show the model or numeric usage. Questions and approvals show **Start: view** when the Bar can answer them and **Open Codex** otherwise. The vertical meters show remaining quota, with context used as the second meter when a second quota window is unavailable. The rear shows the chat title, activity, and full model name, along with project or agent information where applicable.
 
-On Overview, ordinary status changes shuffle the title letters briefly. A changed subtitle fades between labels, while unchanged scrolling text keeps moving during status updates.
+[See Activity, Model, and Usage side by side](screenshots/overview-details.png)
+
+**Ended** keeps the elapsed label in place. While the unit stays in minutes or hours, the changing digits roll up over half a second. After 24 hours, the label shows the activity date in local time, with the year included for dates from a previous calendar year.
+
+![Ended rolling from 9m to 10m, followed by a dated older chat](screenshots/ended-age.gif)
+
+Choose **Settings → Status effect** for **Scramble** (default), **Color sweep**, **Soft settle**, or **Pixel reveal**. The chosen effect applies when the Overview title changes, including **Question**, **Approval**, and **Stopped**. Question and approval actions appear immediately below the title. **Status pill** independently chooses **Off** (default), **Flowing sheen**, **Soft glow**, or **Traveling rim**. Turn on **Ended sweep** for a single green pass when the selected chat finishes. It sweeps through the pill or above the title when the pill is off. With **Text scroll** enabled, the subtitle completes the remaining tool name from its current position before the gap and model label enter. Longer labels get more travel time.
+
+![Four configurable title effects captured together](screenshots/status-effects.gif)
+
+[See all four effects on Question, Approval, and Stopped](screenshots/status-attention.gif)
+
+![All nine dashboard states and the optional Ended sweep shown across Off, Flowing sheen, Soft glow, and Traveling rim](screenshots/status-pills.gif)
+
+The three pill styles animate during **Working**, **Tool**, **Question**, and **Approval**. **Idle**, **Stale**, **Stopped**, **Error**, and **Ended** use steady pills. The optional **Ended sweep** adds one green pass and works with all four pill settings, including **Off**.
+
+[Watch the tool name hand off to the model and reasoning effort](screenshots/subtitle-handoff.gif)
 
 On the front, green means more than 30% headroom, amber means more than 10% to 30%, and red starts at 10% quota remaining or 90% context used. Exhausted quota has an empty meter.
 
 The Desktop relay uses live App Server tool events to show activity such as **Read files**, **Search files**, or **Computer use** inside a Code Mode call. With rollout data alone, the dashboard parses the cell's JavaScript for literal tool calls and shows their names. The labels describe the source, including calls inside branches. For computed names or cells without identifiable calls, the dashboard shows **Code Mode**. [Codex rollout policy](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/rollout/src/policy.rs), [App Server events](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server/src/bespoke_event_handling.rs)
 
-![Tool status with a compact model label, animated Codex logo, and two vertical quota meters](screenshots/overview-working.png)
+![Tool status with the tool name, animated Codex logo, and two vertical quota meters](screenshots/overview-working.png)
 
 These are the activity labels you can see on the front display.
 
@@ -130,6 +208,8 @@ Working and Tool use horizontal particles. Standard is blue, Fast is faster and 
 
 The selected chat’s transitions and newly observed questions or approvals in other chats can trigger sound and lights. Both are on by default and can be toggled separately in **Settings → Start**. The firmware controls the blink cadence and the Bar’s volume setting controls playback volume.
 
+[See the five Test cue selections and LED colors](screenshots/alert-cues.png)
+
 | Event | Light | Sound |
 | --- | --- | --- |
 | Question | Yellow | Two rising notes |
@@ -142,33 +222,59 @@ The selected chat’s transitions and newly observed questions or approvals in o
 
 ![Usage with 78 percent left in the 5 hour window and 43 percent left for the week, with both reset times on the rear](screenshots/usage.png)
 
-The front shows the selected window, remaining percentage, vertical meter and reset time. The rear shows up to two windows, or one for a weekly-only plan. Press **OK** and turn the wheel to choose a window or browse extra model quotas when available.
+The front shows the selected window, remaining percentage, vertical meter and reset time. The rear shows up to two windows, or one for a weekly-only plan. Press **Start**, then turn the wheel to browse available windows, including extra model quotas. Press **OK** from the dashboard to open Usage options.
 
 ![Usage in selection mode showing an extra model quota at 24 percent remaining](screenshots/usage-extra.png)
 
+[See local reset time, countdown, and a weekly-only plan](screenshots/usage-variants.png)
+
 ### Context
 
-![Context at 66 percent with 172,032 of 262,144 tokens used and the sample age on the rear](screenshots/context.png)
+![Context at 95 percent with the partially lit meter row on the front and exact token counts on the rear](screenshots/context.png)
 
-The meters fill as the selected chat uses its context window. The front shows a vertical meter, percentage used and compact or exact counts. The rear shows exact counts and sample age. On compaction, the front meter retracts while the dashboard waits for a new sample. Front quota and context meters animate changes in fill and color.
+The meters fill as the selected chat uses its context window. Both screens show the same percentage. The front shows a vertical meter and compact or exact counts. The rear shows exact counts and sample age. Front quota and context meters ease changes in fill and color over four seconds. The top row fills from left to right, giving each meter 42 fill steps. On compaction, the front meter retracts while the dashboard waits for a new sample.
+
+[See exact token counts](screenshots/context-exact.png) · [Watch the front meter retract after compaction](screenshots/meters.gif)
 
 ### Chats
 
-![Chats in selection mode with one running and one waiting chat shown on the rear](screenshots/chats.png)
+![Chats dashboard with real chat titles and per-chat statuses](screenshots/chats.png)
 
-Browse up to 24 recent chats, four per rear page. The rear shows running and waiting counts and **Start → Next waiting** jumps to a chat that needs input.
+Press **Start**, choose **Projects** or **Projectless**, then turn the wheel through the vertical rows. **Projects** adds a project step before the chat list. Press **Start** or **OK** to open the highlighted group or confirm a chat. **Back** goes up one level and preserves the previous highlight. **OK → Next waiting** jumps to a chat that needs input. **Chat order** sorts by recency or by title.
+
+![Group, project, project chat, and Projectless steps of the chat picker](screenshots/chat-picker.png)
+
+```mermaid
+flowchart TD
+    Chats["Chats dashboard"] -->|"Start or OK → Choose chat"| Group["Choose a group"]
+    Group -->|Projects| Projects["Choose project"]
+    Projects -->|"Start or OK"| ProjectChats["Chats in that project"]
+    Group -->|Projectless| NoProject["Projectless chats"]
+    ProjectChats -->|"Start or OK · select"| Return["Return to Chats or pane options"]
+    NoProject -->|"Start or OK · select"| Return
+    ProjectChats -->|Back| Projects
+    NoProject -->|Back| Group
+    Projects -->|Back| Group
+    Group -->|Back| Return
+```
+
+The companion browses up to 24 recent local chats, including compressed `.jsonl.zst` rollouts under `sessions`. It reads saved names from Codex’s local state database, session index, or rollout metadata. Desktop project assignments and workspace roots determine grouping. Local CLI chats can group by working folder. Archived chats are stored separately. [Codex Usage Tool local SQLite reader](https://github.com/EDM115/codex-usage-tool/blob/master/src/sqlite.ts)
 
 ### Agents
 
 ![Agents page with two active and four observed agents, including a nested researcher](screenshots/agents.png)
 
-The front shows the active-to-observed count for the selected chat. Use **OK** and the wheel to browse agent names. The rear shows running, waiting, ended, stopped, error, or older observations and the current tool where reported. Nested agents appear as `parent/child`. Internal Guardian reviews stay out of the delegated agent count. Progress comes from observed lifecycle and tool events. [Codex 0.174.0 rollout event policy](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/rollout/src/policy.rs#L135-L176)
+The front shows the active-to-observed count for the selected chat. Press **Start**, then turn the wheel to browse the vertical agent list. The rear shows each agent’s status and its current tool when reported on the Agents dashboard. Nested agents appear as `parent/child`. Internal Guardian reviews stay out of the delegated agent count. Progress comes from observed lifecycle and tool events. [Codex 0.174.0 rollout event policy](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/rollout/src/policy.rs#L135-L176)
+
+![Agent picker scrolled below the first four rows with the scrollbar visible](screenshots/agents-picker.png)
 
 ### Settings
 
 ![Settings for the selected chat with model, reasoning effort, service tier, approval policy, reviewer, permissions, and mode](screenshots/settings.png)
 
 The front shows the model and reasoning effort. The rear also shows the service tier, approval policy and reviewer, permissions, and collaboration mode as reported by Codex. On a shared chat, press **Start** to change the model, thinking level, or speed for later turns.
+
+[See display, animation, and alert settings](screenshots/pane-options.png) · [See shared-server choices and reviews](screenshots/shared-controls.png)
 
 ### Browser preview
 Run `npm run stream` from `host/` and open [127.0.0.1:8787](http://127.0.0.1:8787) to see both screens. You can run it alongside `npm start`. The preview shows whatever the Bar is currently displaying, and closes its stream while the browser tab is hidden. Use `npm run stream -- --port 8791` for a different local port.
@@ -177,16 +283,30 @@ Run `npm run stream` from `host/` and open [127.0.0.1:8787](http://127.0.0.1:878
 npm --prefix codex-companion/host run stream -- --device http://192.168.1.50 --token-file ~/.config/busy-bar/api-token
 ```
 
-Choose **Pixels** for a sharp image of the front display or **LEDs** for a spaced matrix with rounded, glowing cells. Both use the same live frames.
+The front opens in **LEDs** mode, which shows a spaced matrix with rounded, glowing cells. Choose **Pixels** to see the raw front frame. Both use the same live feed.
+
+![Browser preview with the same front frame in LEDs and Pixels modes and the live rear display](screenshots/browser-preview.png)
 
 The preview draws at the browser’s frame cadence up to 60 fps. Firmware 1.5.1 pushes up to 10 front-screen updates per second over its status WebSocket. The preview captures the rear screen separately up to 20 times per second, with one request in flight. The logo still plays at 60 fps on the physical Bar. [Firmware screen streaming](https://github.com/busy-app/busybar-firmware/blob/2847aa03/applications/services/web_server/http_api/api_status_streaming.c)
 
-### Optional animation and approval signals
-Overview has a built-in still frame of the Codex logo. To prepare your GIF, install FFmpeg and uv, then run `npm run logo -- path/to/logo.gif` from `host/`. The command crops the shared transparent border, sizes the artwork to fit the full 16-pixel height, and uses the firmware 1.5.1 converter to make a 60 fps loop and a single-frame `idle` section in `assets/logo.anim`. You can also pass your own `.anim` up to 16×16 pixels with `npm start -- --logo path/to/logo.anim`. The built-in frame covers animation upload failures and files without an `idle` section. Keep local artwork in the ignored assets directory unless you have distribution rights. [BUSY animation format](https://docs.busy.app/bar/dev/firmware/file-formats)
+### Logo animation and approval signals
+The companion includes the [source GIF](host/assets/codex-home-hero.gif) and a [ready-to-use animation](host/assets/codex-home-hero.anim). It loads the bundled animation on startup. To use your own GIF, install FFmpeg and uv, then run `npm run logo -- path/to/logo.gif` from `host/` to create a local override at `assets/logo.anim`. The converter fits the artwork into 16×16 pixels and encodes a 60 fps loop with a single-frame `idle` section. You can also pass a `.anim` up to 16×16 pixels with `npm start -- --logo path/to/logo.anim`. The built-in still frame covers animation upload failures and files without an `idle` section. [BUSY animation format](https://docs.busy.app/bar/dev/firmware/file-formats)
 
 For approval alerts in local Codex clients, run `npm run -s hooks` from `host/` and merge the printed entries into your existing `hooks.json` in `CODEX_HOME`. Preserve your other handlers. Review and trust the new handlers in Desktop **Settings → Hooks** or CLI `/hooks`. The optional observer records a temporary pending flag and turn ID. **Open Codex** on Overview means the companion is observing an action that can be handled in the owning client. [Codex hooks](https://learn.chatgpt.com/docs/hooks)
 
 ## Development
 Run `npm test` and `npm run typecheck` from `host/`.
+
+The companion combines local history and quota with optional live controls. The browser preview mirrors the Bar independently.
+
+```mermaid
+flowchart LR
+    History["Codex rollouts and local chat metadata"] --> Host["Companion host"]
+    Quota["Codex account quota"] --> Host
+    Desktop["Desktop relay · requests and tool events"] <-->|Optional| Host
+    Shared["Shared App Server · requests and settings"] <-->|Optional| Host
+    Host <-->|"USB or Wi-Fi · screen output and physical inputs"| Bar["BUSY Bar"]
+    Bar -->|"Front WebSocket and rear screen polling"| Preview["Local browser preview"]
+```
 
 The dashboard was tested on macOS with BUSY Bar firmware 1.5.1 over USB and Wi-Fi. Desktop control uses the macOS launcher. Windows 11 ARM64 passed a smoke test with a simulated device and still needs a physical Bar test.

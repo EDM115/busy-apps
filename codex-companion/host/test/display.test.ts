@@ -3,10 +3,13 @@ import { createServer } from 'node:http'
 import { test } from 'node:test'
 import { BusyBar } from '../src/busy.ts'
 import { pages, render } from '../src/display.ts'
+import { smallWidth } from '../src/front-subtitle.ts'
 import { createFrontTransition } from '../src/front-transition.ts'
+import { createListViewport } from '../src/list-viewport.ts'
 import { createMeterTransition } from '../src/meter-transition.ts'
-import { defaultPreferences } from '../src/preferences.ts'
+import { defaultPreferences, preferenceChoices } from '../src/preferences.ts'
 import type { Chat } from '../src/sessions.ts'
+import { createEndedSweep, statusPillAnimation } from '../src/status-pill.ts'
 
 const now = Date.now()
 const logo = { path: 'codex-logo.anim', width: 16, height: 16, still: true }
@@ -45,7 +48,7 @@ test('the front shows details for each page and marks active selections', () => 
     ['Overview', 'Working', undefined, '5.5·high'],
     ['Usage', 'Weekly', '43%', /^> [A-Z][a-z]{2} \d{2}:\d{2}$/],
     ['Context', 'Context', '66%', '172K / 262K'],
-    ['Chats', 'Chats', '1/1', '> Fixture'],
+    ['Chats', 'Chats', '1/1', 'Fixture'],
     ['Settings', 'Settings', 'high', 'gpt-5.5'],
   ] as const
   for (const [page, title, value, detail] of expected) {
@@ -74,14 +77,35 @@ test('front meters fill vertically and warn when context or quota headroom is lo
       const meter = elements.find(element => element.id === id)
       assert(meter?.type === 'rectangle' && meter.display === 'front')
       assert.equal(meter.width, 3)
-      assert.equal(meter.height, Math.round(14 * value / 100))
+      const pixels = Math.round(42 * value / 100)
+      assert.equal(meter.height, Math.floor(pixels / 3))
       assert.equal(meter.y + meter.height, 15)
       assert.deepEqual(meter.fill_colors, [color])
+      const partial = elements.find(element => element.id === id.replace('.value', '.partial'))
+      if (pixels % 3) {
+        assert(partial?.type === 'rectangle')
+        assert.equal(partial.width, pixels % 3)
+        assert.equal(partial.height, 1)
+        assert.equal(partial.x, meter.x)
+        assert.equal(partial.y, meter.y - 1)
+        assert.deepEqual(partial.fill_colors, [color])
+      } else assert.equal(partial, undefined)
     }
     const rear = context.find(element => element.id === 'back.context.value')
     assert(rear?.type === 'rectangle')
     assert.equal(rear.width, Math.round(142 * used / 100))
   }
+})
+
+test('Context uses the same reading on both screens and a fixed five-pixel front value', () => {
+  const selected = { ...current, context: { used: 473256, capacity: 500000, at: now } }
+  const elements = render({ page: 'Context', chats: [selected], selected, quotaOffset: 0, now })
+  const value = elements.find(element => element.id === 'front.value')
+  assert(value?.type === 'text')
+  assert.equal(value.text, '95%')
+  assert.equal(value.font, 'small')
+  assert.equal(value.scroll_rate, undefined)
+  assert(elements.some(element => element.id === 'back.line.1' && element.type === 'text' && element.text.startsWith('95% used')))
 })
 
 test('long details use native scrolling and a Start menu fits both displays', () => {
@@ -92,8 +116,55 @@ test('long details use native scrolling and a Start menu fits both displays', ()
   assert.equal(detail.text, selected.project)
   const menu = render({ ...view, menuIndex: 1 })
   assert(menu.some(item => item.type === 'text' && item.display === 'front' && item.text === 'Chat order'))
-  assert(menu.some(item => item.type === 'text' && item.id === 'back.title' && item.text === 'Chats menu'))
+  assert(menu.some(item => item.type === 'text' && item.id === 'back.title' && item.text === 'Codex > Chats'))
+  const rowFocus = menu.find(item => item.id === 'back.focus')
+  assert(rowFocus?.type === 'rectangle')
+  const editing = render({ ...view, menuIndex: 1, menuEdit: { value: 'Name', previous: true, next: false } })
+  const valueFocus = editing.find(item => item.id === 'back.edit')
+  assert(valueFocus?.type === 'rectangle')
+  assert.equal(valueFocus.y, rowFocus.y)
+  assert(valueFocus.width < rowFocus.width)
+  assert(!editing.some(item => item.id === 'back.focus'))
+  assert(editing.some(item => item.id === 'back.edit.next' && item.type === 'text' && item.color === '#777777FF'))
+  assert(editing.some(item => item.id === 'back.list.value.1' && item.type === 'text' && item.text === 'Name'))
+  const before = menu.find(item => item.id === 'back.list.row.0')
+  const after = editing.find(item => item.id === 'back.list.row.0')
+  assert(before?.type === 'text' && after?.type === 'text')
+  assert.equal(after.text, 'Choose chat')
+  assert.equal(after.y, before.y)
+  assert(Number.parseInt(after.color.slice(1, 3), 16) < Number.parseInt(before.color.slice(1, 3), 16))
   assert(!menu.some(item => item.id === 'front.value' && item.type === 'text' && item.text === '1/1'))
+})
+
+test('long pickers keep their visible rows anchored and move the scrollbar with the viewport', () => {
+  const chats = Array.from({ length: 10 }, (_, index) => ({ ...current, id: `chat-${index}`, title: `Chat ${index}` }))
+  const rows = chats.map(chat => ({ id: chat.id, label: chat.title, chat }))
+  const viewport = createListViewport()
+  const paint = (index: number, time: number) => viewport.update(time, resolve =>
+    render({ page: 'Chats', focus: true, selected: chats[0], chatPicker: { key: 'picker:Chats:chats:fixture', title: 'Fixture', rows, index }, chats, quotaOffset: 0, now }, undefined, resolve)
+  )
+  const find = (frame: ReturnType<typeof paint>, id: string) => frame.result.find(element => element.id === id)
+  const entry = paint(0, 0)
+  const dashboard = render({ page: 'Chats', selected: chats[0], chats, quotaOffset: 0, now })
+  assert.equal(dashboard.filter(element => element.id.startsWith('back.pane.')).length, pages.length)
+  assert(!entry.result.some(element => element.id.startsWith('back.pane.')))
+  const atEdge = paint(3, 100)
+  assert.equal(find(entry, 'back.list.row.0')?.y, find(atEdge, 'back.list.row.0')?.y)
+  assert.equal(find(entry, 'back.scroll.thumb')?.y, find(atEdge, 'back.scroll.thumb')?.y)
+  const scrolling = paint(4, 200)
+  assert(find(scrolling, 'back.list.clip.bottom'))
+  assert(find(scrolling, 'back.focus'))
+  assert(scrolling.nextAt < Infinity)
+  const moved = paint(4, 400)
+  assert.equal(find(moved, 'back.list.row.0'), undefined)
+  assert.equal(find(moved, 'back.list.row.1')?.y, 22)
+  assert(find(moved, 'back.scroll.thumb')!.y > find(entry, 'back.scroll.thumb')!.y)
+  const backUp = paint(3, 500)
+  assert.equal(find(backUp, 'back.list.row.1')?.y, 22)
+  const idle = paint(3, 1500)
+  assert.equal(idle.nextAt, Infinity)
+  assert.notDeepEqual(find(backUp, 'back.scroll.thumb'), find(idle, 'back.scroll.thumb'))
+  assert(find(idle, 'front.scroll.thumb'))
 })
 
 test('motion follows the reported tier and clears on completion or when disabled', () => {
@@ -109,7 +180,7 @@ test('motion follows the reported tier and clears on completion or when disabled
   assert(!render({ ...view, selected: current, preferences: { ...defaultPreferences, motion: false } }).some(item => item.id === 'front.motion'))
 })
 
-test('Overview shuffles the changed title for one second and briefly fades changed details', () => {
+test('Overview defaults to Scramble and supports all four status effects', () => {
   const animation = createFrontTransition()
   const frame = (selected: Chat) => render({ page: 'Overview', chats: [selected], selected, quotaOffset: 0, now })
   const at = (elements: ReturnType<typeof render>, id: string) => {
@@ -119,20 +190,144 @@ test('Overview shuffles the changed title for one second and briefly fades chang
   }
   const working = { ...current, model: 'gpt-6.2-sol', effort: 'xhigh' }
   const sameDetail = { ...working, status: 'Tool' as const }
-  const newDetail = { ...sameDetail, step: 'Reading files' }
   assert.equal(animation.update(frame(working), current.id, 0).nextAt, Infinity)
   const begin = animation.update(frame(sameDetail), current.id, 100)
   assert.notEqual(at(begin.elements, 'front.title').text, 'Tool')
   assert.deepEqual(at(begin.elements, 'front.detail'), at(frame(sameDetail), 'front.detail'))
-  const midpoint = animation.update(frame(newDetail), current.id, 600)
+  const midpoint = animation.update(frame(sameDetail), current.id, 600)
   assert.match(at(midpoint.elements, 'front.title').text, /^To/)
-  assert.equal(at(midpoint.elements, 'front.detail').text, '6.2-sol·xhigh')
-  const faded = animation.update(frame(newDetail), current.id, 710)
-  assert.equal(at(faded.elements, 'front.detail').text, 'Reading files')
-  assert.notEqual(at(faded.elements, 'front.detail').color, '#FFFFFFFF')
-  const resting = animation.update(frame(newDetail), current.id, 1100)
-  assert.deepEqual(resting.elements, frame(newDetail))
+  const resting = animation.update(frame(sameDetail), current.id, 1100)
+  assert.deepEqual(resting.elements, frame(sameDetail))
   assert.equal(resting.nextAt, Infinity)
+
+  const choices = preferenceChoices(defaultPreferences, 'statusEffect')
+  assert.deepEqual(choices.map(choice => choice.label), ['Scramble', 'Color sweep', 'Soft settle', 'Pixel reveal'])
+  assert(choices[0].selected)
+  for (const effect of ['Color sweep', 'Soft settle', 'Pixel reveal'] as const) {
+    animation.reset()
+    animation.update(frame(working), current.id, 0, effect)
+    const active = animation.update(frame(sameDetail), current.id, 100, effect)
+    const title = at(active.elements, 'front.title')
+    if (effect === 'Color sweep') assert(active.elements.some(element => element.id === 'front.effect.head') && title.text === 'Tool')
+    if (effect === 'Soft settle') assert(title.y < 0 && title.text === 'Working')
+    if (effect === 'Pixel reveal') assert(title.width < at(frame(sameDetail), 'front.title').width && title.text === 'Tool')
+    assert.deepEqual(animation.update(frame(sameDetail), current.id, 1100, effect).elements, frame(sameDetail))
+  }
+})
+
+test('subtitle changes carry the active scroll position into an eased handoff', () => {
+  const animation = createFrontTransition()
+  const tool = { ...current, status: 'Tool' as const, model: 'gpt-6.2-sol', effort: 'high', step: 'Reading the display firmware and comparing the animated frames' }
+  const working = { ...tool, status: 'Working' as const, step: undefined }
+  const frame = (selected: Chat, scroll = true) => render({ page: 'Overview', chats: [selected], selected, quotaOffset: 0, now, preferences: { ...defaultPreferences, scroll } })
+  const details = (elements: ReturnType<typeof render>) => elements.flatMap(element => element.type === 'text' && element.id.startsWith('front.detail') ? [element] : [])
+  animation.update(frame(tool), current.id, 0)
+  const steady = animation.update(frame(tool), current.id, 2400)
+  const [outgoing] = details(steady.elements)
+  assert(outgoing.x < 17 && outgoing.text === tool.step)
+  const handoff = animation.update(frame(working), current.id, 2400)
+  assert.deepEqual(details(handoff.elements), [outgoing])
+  let paired = false
+  for (let at = 2500; at < 5000; at += 100) {
+    const moving = details(animation.update(frame(working), current.id, at).elements)
+    const old = moving.find(element => element.text === tool.step)
+    const incoming = moving.find(element => element.text === '6.2-sol·high')
+    if (!old || !incoming) continue
+    assert(old.x < outgoing.x && incoming.x > 17)
+    assert.equal(old.width, smallWidth(tool.step))
+    assert.equal(incoming.x - (old.x + old.width), 7)
+    paired = true
+  }
+  assert(paired, 'the model should follow the entire tool label and a seven-pixel gap')
+  assert.equal(details(animation.update(frame(working), current.id, 5000).elements)[0].x, 17)
+  animation.update(frame(tool, false), current.id, 5100)
+  const stationary = animation.update(frame(working, false), current.id, 5200)
+  assert.deepEqual(details(stationary.elements), details(frame(working, false)))
+})
+
+test('Question and Approval animate their titles while the action is readable immediately', () => {
+  const quota = { at: now, rows: [{ id: 'five', label: '5 hour', remaining: 78 }, { id: 'weekly', label: 'Weekly', remaining: 43 }] }
+  const frame = (selected: Chat, liveRequests = 0) => render({ page: 'Overview', chats: [selected], selected, quota, quotaOffset: 0, liveRequests, now })
+  const engine = createFrontTransition()
+  for (const [status, hint] of [['Question', 'Start: view'], ['Approval', 'Open Codex']] as const) {
+    engine.reset()
+    engine.update(frame({ ...current, status: 'Tool', step: 'Reading reports and analyzing results' }), current.id, 0)
+    const incoming = frame({ ...current, status }, status === 'Question' ? 1 : 0)
+    const active = engine.update(incoming, current.id, 2000)
+    const title = active.elements.find(element => element.id === 'front.title')
+    const prompt = active.elements.find(element => element.id === 'front.prompt')
+    assert(title?.type === 'text' && title.text !== status)
+    assert(prompt?.type === 'text' && prompt.text === hint && !prompt.scroll_rate && smallWidth(hint) <= prompt.width)
+    assert(!active.elements.some(element => element.id.startsWith('front.detail')))
+    assert.deepEqual(engine.update(incoming, current.id, 3100).elements, incoming)
+  }
+})
+
+test('Ended rolls changing digits within half a second and shows old chat dates in place', () => {
+  const animation = createFrontTransition()
+  const reference = new Date(2026, 11, 8, 12).getTime()
+  const chat = { ...current, status: 'Ended' as const, activityAt: reference }
+  const frame = (timestamp: number, selected = chat) => render({ page: 'Overview', chats: [selected], selected, quotaOffset: 0, now: timestamp })
+  const label = (elements: ReturnType<typeof render>) => elements.find(element => element.id === 'front.age')
+  const refresh = (at: number) => animation.update(frame(at), chat.id, at)
+  const digits = (elements: ReturnType<typeof render>) => elements.find(element => element.id === 'front.age.digits')
+  const first = refresh(reference + 9 * 60_000)
+  assert(label(first.elements)?.type === 'text')
+  const start = reference + 10 * 60_000
+  const roll = refresh(start)
+  const middle = refresh(start + 300)
+  assert.deepEqual(digits(roll.elements), digits(first.elements))
+  assert.notDeepEqual(digits(roll.elements), digits(middle.elements))
+  assert.equal(roll.nextAt, start + 100)
+  const steady = refresh(start + 500)
+  assert.notDeepEqual(digits(steady.elements), digits(middle.elements))
+  assert.deepEqual(label(steady.elements), label(first.elements))
+  assert.equal(steady.nextAt, Infinity)
+  const old = { ...chat, id: 'old', activityAt: new Date(2025, 10, 9, 12).getTime() }
+  const initial = animation.update(frame(reference, old), old.id, reference)
+  const date = label(initial.elements)
+  assert(date?.type === 'text' && date.text === '9 Nov 25' && date.scroll_rate === undefined)
+  assert(!initial.elements.some(element => element.id === 'front.age.digits'))
+})
+
+test('all three status pills are separate from the text effect and the one-shot green sweep', () => {
+  const choices = preferenceChoices({ ...defaultPreferences, statusEffect: 'Color sweep' }, 'statusPill')
+  assert.deepEqual(choices.map(choice => choice.label), ['Off', 'Flowing sheen', 'Soft glow', 'Traveling rim'])
+  assert(choices[0].selected)
+  assert(choices.every(choice => choice.preferences.statusEffect === 'Color sweep'))
+  const find = (elements: ReturnType<typeof render>) => elements.find(element => element.id.startsWith('front.pill'))
+  const view = { page: 'Overview', chats: [current], selected: current, quotaOffset: 0, now, pill: 'status.anim' } as const
+  assert.equal(find(render(view)), undefined)
+  for (const { preferences } of choices.slice(1)) {
+    const working = find(render({ ...view, preferences }))
+    assert(working?.type === 'animation' && working.section === 'working' && working.loop)
+    const done = { ...view, selected: { ...current, status: 'Ended' as const }, preferences }
+    const steady = find(render(done))
+    assert(steady?.type === 'animation' && steady.section === 'ended' && !steady.loop)
+    const finish = find(render({ ...done, sweep: true, preferences: { ...preferences, endedSweep: true } }))
+    assert(finish?.type === 'animation' && finish.section === 'sweep' && !finish.loop)
+    const encoded = statusPillAnimation(preferences.statusPill)
+    assert.equal(encoded[11], 2)
+    assert(encoded.includes(Buffer.from('working\0')) && encoded.includes(Buffer.from('sweep\0')))
+  }
+  const finishAlone = render({ ...view, selected: { ...current, status: 'Ended' }, sweep: true, preferences: { ...defaultPreferences, endedSweep: true } })
+  const accent = find(finishAlone)
+  assert(accent?.type === 'animation' && accent.section === 'sweep' && !accent.loop)
+  assert.equal(finishAlone.find(element => element.id === 'front.title')?.x, 17)
+})
+
+test('completion sweeps play once for the current visible chat and never on its first appearance', () => {
+  const tracker = createEndedSweep()
+  assert.equal(tracker.update('first', 'Ended', 0, true), undefined)
+  assert.equal(tracker.update('first', 'Working', 100, true), undefined)
+  const finish = tracker.update('first', 'Ended', 200, true)
+  assert(finish && finish > 200)
+  assert.equal(tracker.update('first', 'Ended', 500, true), finish)
+  assert.equal(tracker.update('first', 'Ended', finish, true), undefined)
+  assert.equal(tracker.update('other', 'Ended', 1400, true), undefined)
+  tracker.update('other', 'Working', 1500, true)
+  assert.equal(tracker.update('other', 'Ended', 1700, false), undefined)
+  assert.equal(tracker.update('other', 'Ended', 1800, true), undefined)
 })
 
 test('front meters retract on compaction and animate quota resets without delaying numeric readings', () => {
@@ -147,20 +342,20 @@ test('front meters retract on compaction and animate quota resets without delayi
   const compacted = { ...view, selected: { ...selected, context: undefined } }
   const start = animation.update(compacted, 100)
   assert(start.elements.some(element => element.id === 'front.detail' && element.type === 'text' && element.text === 'No sample yet'))
-  const falling = fill(animation.update(compacted, 300).elements)
+  const falling = fill(animation.update(compacted, 2100).elements)
   assert(falling && falling.height < 13 && falling.height > 0)
   assert.notDeepEqual(falling.fill_colors, ['#FF6262FF'])
-  assert.equal(fill(animation.update(compacted, 700).elements), undefined)
+  assert.equal(fill(animation.update(compacted, 4100).elements), undefined)
 
   const usage = { ...view, page: 'Usage' as const, quota: { at: now, rows: [{ id: 'five', label: '5 hour', remaining: 10 }] } }
   const renewed = { ...usage, quota: { at: now, rows: [{ ...usage.quota.rows[0], remaining: 100 }] } }
   assert.equal(fill(animation.update(usage, 0).elements)?.height, 1)
   const reset = animation.update(renewed, 100)
   assert(reset.elements.some(element => element.id === 'front.value' && element.type === 'text' && element.text === '100%'))
-  const rising = fill(animation.update(renewed, 300).elements)
+  const rising = fill(animation.update(renewed, 2100).elements)
   assert(rising && rising.height > 1 && rising.height < 14)
   assert.notDeepEqual(rising.fill_colors, ['#69DC9FFF'])
-  assert.deepEqual(fill(animation.update(renewed, 700).elements)?.fill_colors, ['#69DC9FFF'])
+  assert.deepEqual(fill(animation.update(renewed, 4100).elements)?.fill_colors, ['#69DC9FFF'])
 })
 
 test('refreshing short-lived widgets preserves scrolling labels and page changes retire obsolete widgets', async t => {

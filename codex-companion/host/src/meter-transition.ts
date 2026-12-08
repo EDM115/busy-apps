@@ -1,4 +1,8 @@
 import { render, type Dashboard, type MeterAppearance } from './display.ts'
+import type { ResolveViewport } from './list-viewport.ts'
+
+const duration = 4000
+const interval = 100
 
 type MeterState = {
   identity: string
@@ -27,7 +31,7 @@ export function createMeterTransition() {
     meters.clear()
   }
 
-  function update(view: Dashboard, now: number) {
+  function update(view: Dashboard, now: number, resolveViewport?: ResolveViewport) {
     if (page !== view.page || chat !== view.selected?.id || view.control || view.menuIndex !== undefined) reset()
     page = view.page
     chat = view.selected?.id
@@ -42,12 +46,11 @@ export function createMeterTransition() {
       else if (previous.target?.value === target?.value && previous.target?.color === target?.color) state = previous
       else state = { identity, target, change: { from: previous.visible ?? empty, started: now } }
 
-      const duration = 600
-      const interval = 100
       const change = state.change
       if (change && now - change.started < duration) {
         const elapsed = Math.max(0, now - change.started)
-        const progress = 1 - (1 - elapsed / duration) ** 2
+        const time = elapsed / duration
+        const progress = time * time * (3 - 2 * time)
         const to = target ?? empty
         state.visible = {
           value: change.from.value + (to.value - change.from.value) * progress,
@@ -60,7 +63,7 @@ export function createMeterTransition() {
       }
       meters.set(id, state)
       return state.visible
-    })
+    }, resolveViewport)
     for (const id of meters.keys()) if (!seen.has(id)) meters.delete(id)
     return { elements, nextAt }
   }

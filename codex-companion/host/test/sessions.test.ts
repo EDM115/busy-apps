@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { appendFile, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises'
+import { appendFile, mkdir, mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { zstdCompressSync } from 'node:zlib'
 import { chatStatus, createSessionScanner } from '../src/sessions.ts'
 
 const at = Date.parse('2026-12-01T10:00:00Z')
@@ -10,9 +11,12 @@ const line = (type: string, payload: object, offset = 0) => JSON.stringify({ tim
 const event = (type: string, payload: object = {}, offset = 0) => line('event_msg', { ...payload, type }, offset)
 
 async function fixture(t: TestContext) {
-  const directory = await mkdtemp(join(tmpdir(), 'busy-sessions-'))
-  t.after(() => rm(directory, { recursive: true, force: true }))
+  const home = await mkdtemp(join(tmpdir(), 'busy-sessions-'))
+  const directory = join(home, 'sessions')
+  await mkdir(directory)
+  t.after(() => rm(home, { recursive: true, force: true }))
   return {
+    home,
     scan: createSessionScanner(directory),
     async add(id: string, metadata: object, mtime: number, ...events: string[]) {
       const path = join(directory, `rollout-${id}.jsonl`)
@@ -22,6 +26,32 @@ async function fixture(t: TestContext) {
     },
   }
 }
+
+test('the scanner preserves real titles and resolves Desktop project membership before folder fallbacks', async t => {
+  const { scan, add, home } = await fixture(t)
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(join(home, 'state_5.sqlite'))
+  db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT, project_id TEXT); CREATE TABLE projects (id TEXT, name TEXT);")
+  db.exec("INSERT INTO threads VALUES ('named', 'Repair runtime', 'Original title', 'new'), ('manual', NULL, 'Fallback', NULL); INSERT INTO projects VALUES ('new', 'The project');")
+  db.close()
+  await writeFile(join(home, 'session_index.jsonl'), ['{"id":"named","thread_name":"Old title"}', '{"id":"manual","thread_name":"Draft"}', '{"id":"manual","thread_name":"Sketch notes"}', '{"incomplete"'].join('\n'))
+  await writeFile(join(home, '.codex-global-state.json'), JSON.stringify({
+    'local-projects': { a: { name: 'Workspace', rootPaths: ['/projects/Fixture'] }, b: { name: 'Tools', rootPaths: ['/projects/Fixture/tools'] } },
+    'projectless-thread-ids': ['manual'],
+    'electron-owner-value:thread-workspace-root-hints:fixture': { worktree: '/projects/Fixture/tools' },
+  }))
+  await add('named', {}, 1, event('task_complete'))
+  await add('manual', { originator: 'Codex Desktop' }, 2, event('task_complete'))
+  await add('worktree', { originator: 'Codex Desktop', cwd: '/temporary/checkouts/branch' }, 3, event('task_started'))
+  await add('cli', { source: 'cli', cwd: '/projects/Fixture-other', title: 'CLI title' }, 4, event('task_complete'))
+  const found = Object.fromEntries((await scan()).map(chat => [chat.id, [chat.title, chat.project, chat.projectKey]]))
+  assert.deepEqual(found.named, ['Repair runtime', 'The project', 'project:new'])
+  assert.deepEqual(found.manual, ['Sketch notes', 'Projectless', null])
+  assert.deepEqual(found.worktree, [undefined, 'Tools', 'project:b'])
+  assert.deepEqual(found.cli, ['CLI title', 'Fixture-other', 'folder:/projects/Fixture-other'])
+  await writeFile(join(home, 'session_index.jsonl'), '{"id":"manual","thread_name":"Renamed notes"}\n')
+  assert.equal((await scan()).find(chat => chat.id === 'manual')?.title, 'Renamed notes')
+})
 
 test('the scanner groups newer nested subagent rollouts under their own root chats', async t => {
   const { scan, add } = await fixture(t)
@@ -72,6 +102,26 @@ test('the scanner updates a subagent from appended events, including stop, retry
 
   await appendFile(child, event('task_complete', { error: { message: 'Fixture failure' } }, 5))
   assert.deepEqual((await scan())[0].agents, [{ id: 'child', name: 'Ada', status: 'Error', activityAt: at + 5000 }])
+})
+
+test('compressed rollouts preserve recent events and nested agents, and yield to an adjacent live copy', async t => {
+  const { scan, add } = await fixture(t)
+  const root = await add('root', {}, 1, line('response_item', { content: 'a'.repeat(3 * 1024 * 1024) }), event('task_complete', {}, 3))
+  const agent = await add('agent', { parent_thread_id: 'root', thread_source: 'subagent', agent_nickname: 'Reader' }, 2, event('task_started'), event('task_complete', {}, 2))
+  for (const file of [root, agent]) {
+    await writeFile(file + '.zst', zstdCompressSync(await readFile(file)))
+    await rm(file)
+  }
+  await writeFile(root.replace('rollout-root', 'rollout-invalid') + '.zst', 'not Zstd')
+  const [resting] = await scan()
+  assert.equal(resting.status, 'Ended')
+  assert.equal(resting.activityAt, at + 3000)
+  assert.equal(resting.agents?.[0].name, 'Reader')
+  await add('root', {}, 4, event('task_started', {}, 4))
+  const live = await scan()
+  assert.equal(live.length, 1)
+  assert.equal(live[0].status, 'Working')
+  assert.equal(live[0].agents?.[0].status, 'Ended')
 })
 
 test('recent child activity keeps its older root within the recent chats limit', async t => {

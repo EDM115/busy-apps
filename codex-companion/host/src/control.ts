@@ -10,13 +10,13 @@ export type Intent =
   | { kind: 'update', id: string, expected: LiveSettings, patch: SettingsPatch }
   | { kind: 'interrupt', id: string, turnId: string }
 
-type Choice = { label: string, next: () => ControlStep, detail?: string }
+type Choice = { label: string, next: () => ControlStep, detail?: string, unchanged?: boolean }
 export type ControlStep =
-  | { kind: 'choose', title: string, scope: string, detail?: string, prompt?: string, choices: readonly Choice[], index: number }
+  | { kind: 'choose', title: string, scope: string, detail?: string, prompt?: string, choices: readonly Choice[], index: number, settings?: LiveSettings }
   | { kind: 'review', title: string, scope: string, lines: readonly string[], page: number, intent: Intent }
   | { kind: 'notice', title: string, scope: string, detail: string }
 
-export type ControlPanel = { title: string, frontTitle?: string, front: string, lines: readonly string[], footer: string, holdProgress?: number }
+export type ControlPanel = { title: string, frontTitle?: string, front: string, lines: readonly string[], footer: string, holdProgress?: number, choiceRow?: number }
 
 const titles: Record<Setting, string> = { model: 'Model', effort: 'Thinking level', serviceTier: 'Speed tier' }
 const reviewPageSize = 3
@@ -139,7 +139,8 @@ export function requestSteps(live: Pick<LiveChat, 'requests'>, scope: string, no
       { label: 'Open Codex', next: () => notice(label, scope, 'Review in Codex') },
     ], { detail: identity }) }
   })
-  return choices.length === 1 ? choices[0].next() : choose('Requests', scope, choices, { detail: 'No live requests' })
+  if (!choices.length) return notice('Requests', scope, 'No live requests')
+  return choices.length === 1 ? choices[0].next() : choose('Requests', scope, choices)
 }
 
 export function settingsSteps(field: Setting, live: LiveChat, scope: string): ControlStep {
@@ -150,7 +151,11 @@ export function settingsSteps(field: Setting, live: LiveChat, scope: string): Co
     : field === 'effort' ? (current?.efforts ?? []).map(value => ({ value, label: value }))
       : [{ value: null, label: 'Model default' }, ...(current?.tiers ?? []).filter(tier => tier.id !== 'default').map(tier => ({ value: tier.id, label: tier.label }))]
   const previous = field === 'serviceTier' && settings.serviceTier === 'default' ? null : settings[field] ?? null
-  const choices = options.filter(option => option.value !== previous).map(({ label, value }) => ({ label, next: () => {
+  if ((field !== 'model' && !current) || !options.some(option => option.value !== previous)) return notice(title, scope, 'No alternatives available')
+  const index = options.findIndex(option => option.value === previous)
+  if (index < 0) options.unshift({ value: previous, label: previous ?? 'Default' })
+  const choices = options.map(({ label, value }) => ({ label, unchanged: value === previous, next: () => {
+    if (value === previous) return notice(title, scope, 'No change')
     const patch: SettingsPatch = field === 'serviceTier' ? { serviceTier: value } : value ? { [field]: value } : {}
     const wireName = field === 'model' && value !== label ? String(value) : undefined
     const lines = [`Current: ${previous ?? 'Default'}`, `Next: ${label}`, ...(wireName ? [`ID: ${wireName}`] : []), 'Applies to later turns']
@@ -167,7 +172,7 @@ export function settingsSteps(field: Setting, live: LiveChat, scope: string): Co
     }
     return review(title, scope, lines, { kind: 'update', id, expected: settings, patch })
   } }))
-  return choose(title, scope, field === 'model' || current ? choices : [], { detail: 'No alternatives available' })
+  return { kind: 'choose', title, scope, choices, index: Math.max(0, index), settings }
 }
 
 export function interruptSteps(live: LiveChat, scope: string): ControlStep {
@@ -178,8 +183,15 @@ export function canSubmit(step: ControlStep): boolean {
   return step.kind === 'review' && (step.page + 1) * reviewPageSize >= step.lines.length
 }
 
+export function moveSelection(index: number, delta: number, length: number): number {
+  return Math.max(0, Math.min(length - 1, index + delta))
+}
+
 export function scrollControl(step: ControlStep, delta: number): ControlStep {
-  if (step.kind === 'choose') return { ...step, index: ((step.index + delta) % step.choices.length + step.choices.length) % step.choices.length }
+  if (step.kind === 'choose') {
+    const index = moveSelection(step.index, delta, step.choices.length)
+    return index === step.index ? step : { ...step, index }
+  }
   if (step.kind === 'review') {
     const page = Math.max(0, Math.min(Math.ceil(step.lines.length / reviewPageSize) - 1, step.page + Math.sign(delta)))
     return page === step.page ? step : { ...step, page }
@@ -198,8 +210,8 @@ export function panelFor(step: ControlStep, hold?: number | 'expired'): ControlP
     const choice = step.choices[step.index]
     const position = step.choices.length > 1 ? `${step.index + 1}/${step.choices.length}` : undefined
     const frontTitle = step.prompt ?? (position ? `${step.title} ${position}` : undefined)
-    const footer = position ? `Wheel ${position} / Start: select` : 'Start: select / Back: exit'
-    return { title: step.title, frontTitle, front: choice.label, lines: [step.scope, step.prompt ?? step.detail ?? '', `> ${choice.label}`, choice.detail ?? ''], footer }
+    const footer = position ? `Wheel ${position} / Start: select` : 'Start: select / Back'
+    return { title: step.title, frontTitle, front: choice.label, lines: [step.scope, step.prompt ?? step.detail ?? '', choice.label, choice.detail ?? ''], footer, choiceRow: 2 }
   }
   if (step.kind === 'review') {
     const final = canSubmit(step)
@@ -210,7 +222,7 @@ export function panelFor(step: ControlStep, hold?: number | 'expired'): ControlP
     if (hold === 'expired') return { ...panel, front: 'Hold again', footer: 'Release, then hold again' }
     if (hold === 1) return { ...panel, front: 'Release', footer: 'Release START to send', holdProgress: hold }
     if (hold !== undefined) return { ...panel, front: 'Holding...', footer: 'Keep holding START', holdProgress: hold }
-    return { ...panel, front: 'Hold START', footer: 'Hold START / Back: cancel' }
+    return { ...panel, front: 'Hold START', footer: step.page ? 'Hold START / Back: previous' : 'Hold START / Back' }
   }
-  return { title: step.title, front: step.detail, lines: [step.scope, step.detail], footer: 'Back: exit' }
+  return { title: step.title, front: step.detail, lines: [step.scope, step.detail], footer: 'Back: return' }
 }
