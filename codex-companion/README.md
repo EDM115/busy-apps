@@ -153,7 +153,7 @@ flowchart TD
 
 ## Screen guide
 
-These are captures from a BUSY Bar running firmware 1.5.1 with synthetic chats, requests, and quota values. Paired captures show the color front on the left and the monochrome rear on the right. The symbols at the far right of the rear are the Bar’s system indicators. The bundled Codex logo appears on every page. It loops during **Working** and **Tool** and uses its still frame in the other states.
+These captures use a BUSY Bar running firmware 1.5.1 with sample chats, requests, and quota values. The front uses the browser preview’s **LEDs** rendering to show the spacing and glow of the 72 × 16 matrix. Paired captures show the color front on the left and the monochrome rear on the right. The symbols at the far right of the rear are the Bar’s system indicators. The bundled Codex logo appears on every page. It loops during **Working** and **Tool** and uses its still frame in the other states.
 
 ### Overview
 
@@ -262,7 +262,7 @@ The companion browses up to 24 recent local chats, including compressed `.jsonl.
 
 ### Agents
 
-![Agents page with two active and four observed agents, including a nested researcher](screenshots/agents.png)
+![Agents page with three active or waiting agents out of seven, including a nested researcher](screenshots/agents.png)
 
 The front shows the active-to-observed count for the selected chat. Press **Start**, then turn the wheel to browse the vertical agent list. The rear shows each agent’s status and its current tool when reported on the Agents dashboard. Nested agents appear as `parent/child`. Internal Guardian reviews stay out of the delegated agent count. Progress comes from observed lifecycle and tool events. [Codex 0.174.0 rollout event policy](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/rollout/src/policy.rs#L135-L176)
 
@@ -285,7 +285,7 @@ npm --prefix codex-companion/host run stream -- --device http://192.168.1.50 --t
 
 The front opens in **LEDs** mode, which shows a spaced matrix with rounded, glowing cells. Choose **Pixels** to see the raw front frame. Both use the same live feed.
 
-![Browser preview with the same front frame in LEDs and Pixels modes and the live rear display](screenshots/browser-preview.png)
+![Browser preview in LEDs mode with the color front and monochrome rear displays](screenshots/browser-preview.png)
 
 The preview draws at the browser’s frame cadence up to 60 fps. Firmware 1.5.1 pushes up to 10 front-screen updates per second over its status WebSocket. The preview captures the rear screen separately up to 20 times per second, with one request in flight. The logo still plays at 60 fps on the physical Bar. [Firmware screen streaming](https://github.com/busy-app/busybar-firmware/blob/2847aa03/applications/services/web_server/http_api/api_status_streaming.c)
 
