@@ -202,3 +202,22 @@ test('refuses remote WebSocket endpoints and embedded credentials', () => {
     assert.throws(() => new AppServer(endpoint, '/ignored', () => {}))
   }
 })
+
+test('shared-server plan updates follow only the current thread and turn', async t => {
+  const server = await fixture(t)
+  const client = server.start()
+  client.select('live-chat')
+  await until(() => client.get()?.turnId, 'the current turn')
+  const peer = server.peers[0]
+  const plan = [{ step: 'Build', status: 'in_progress' }]
+  send(peer, { method: 'turn/plan/updated', params: { ...approval, plan } })
+  assert.deepEqual(await until(() => client.get()?.plan, 'the current plan'), plan)
+  send(peer, { method: 'turn/plan/updated', params: { ...approval, turnId: 'previous', plan: [] } })
+  send(peer, { method: 'turn/plan/updated', params: { ...approval, threadId: 'other', plan: [] } })
+  send(peer, { method: 'serverRequest/resolved', params: { threadId: 'live-chat', requestId: 'approval-1' } })
+  await until(() => client.get()?.requests.length === 0, 'request resolution')
+  assert.deepEqual(client.get()?.plan, plan)
+  send(peer, { method: 'turn/started', params: { threadId: 'live-chat', turn: { id: 'next' } } })
+  await until(() => client.get()?.turnId === 'next', 'the following turn')
+  assert.equal(client.get()?.plan, undefined)
+})

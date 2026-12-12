@@ -15,11 +15,13 @@ import { alertColors, alerts, alertSound, isAlert, type Alert } from './feedback
 import { createFrontTransition } from './front-transition.ts'
 import { createListViewport } from './list-viewport.ts'
 import { readLogoInfo } from './logo.ts'
-import { createMeterTransition } from './meter-transition.ts'
+import { createMeterTransition, meterResetAnimation } from './meter-transition.ts'
 import { motionAnimation } from './motion.ts'
+import { createChatFollower, createToolPlayback, observedStatus } from './overview.ts'
+import { planProgress } from './plan.ts'
 import { showPermission } from './permission.ts'
-import { defaultPreferences, isPreference, nextOverviewDetail, pageMenu, preferenceChoices, readPreferences, writePreferences } from './preferences.ts'
-import { chatStatus, createSessionScanner, type Chat, type ChatStatus } from './sessions.ts'
+import { defaultPreferences, displayPreferences, isPreference, nextOverviewDetail, pageMenu, preferenceChoices, readPreferences, writePreferences } from './preferences.ts'
+import { createSessionScanner, type Chat, type ChatStatus } from './sessions.ts'
 import { createStatusCue, statusPillAnimation, type StatusPill } from './status-pill.ts'
 import type { QuotaSample } from './usage.ts'
 
@@ -111,11 +113,17 @@ async function main() {
     let chats: Chat[] = []
     let selectedId: string | undefined
     let agentIndex = 0
+    let agentId: string | undefined
+    let planIndex = 0
+    let observed: Chat[] = []
+    let scanRequest: Promise<void> | undefined
+    const follower = createChatFollower()
+    const playback = createToolPlayback()
     let pageIndex = 0
     let overviewDetail: Dashboard['overviewDetail']
     let focus = false
     let quotaCandidate = 0
-    let agentCandidate = 0
+    let candidateId: string | undefined
     let menuIndex: number | undefined
     let localChoice: { labels: string[], index: number, confirm: (index: number) => void, direct?: boolean } | undefined
     let testCueIndex = 0
@@ -131,6 +139,9 @@ async function main() {
     let motionData: Buffer | undefined
     let motionRequest: Promise<void> | undefined
     let motionRetryAt = 0
+    let meterAnimation: string | undefined
+    let meterRequest: Promise<void> | undefined
+    let meterFailed = false
     let pill: { style: StatusPill, path: string } | undefined
     let pillRequest: Promise<void> | undefined
     let pillRetry: { style: StatusPill, at: number } | undefined
@@ -157,9 +168,15 @@ async function main() {
     const menuFor = (page: typeof pages[number]) => pageMenu(page, currentPreferences(), alerts[testCueIndex], controlMode)
 
     function openPicker(page: typeof pages[number]) {
+      if (page === 'Plan') {
+        const plan = selectedChat()?.plan ?? []
+        planIndex = planProgress(plan).index
+        focus = plan.length > 0
+        return focus
+      }
       focus = page === 'Chats' ? chatPicker.begin(chats, selectedChat()) : page === 'Agents' ? Boolean(selectedChat()?.agents?.length) : Boolean(currentQuota(chats, quota)?.rows.length)
       quotaCandidate = quotaOffset
-      agentCandidate = agentIndex
+      candidateId = selectedChat()?.agents?.[agentIndex]?.id
       return focus
     }
 
@@ -168,12 +185,12 @@ async function main() {
         if (!confirm) focus = chatPicker.back()
         else {
           const chosen = chatPicker.choose(visibleChats(), selectedChat())
-          if (chosen) { selectChat(chosen); focus = false }
+          if (chosen) { selectChat(chosen); follower.pin(Date.now()); focus = false }
         }
         return
       }
       if (confirm && page === 'Usage' && quotaCandidate < (currentQuota(chats, quota)?.rows.length ?? 0)) quotaOffset = quotaCandidate
-      if (confirm && page === 'Agents' && agentCandidate < (selectedChat()?.agents?.length ?? 0)) agentIndex = agentCandidate
+      if (confirm && page === 'Agents') agentId = candidateId
       focus = false
     }
 
@@ -182,7 +199,8 @@ async function main() {
       selectedId = id
       overviewDetail = undefined
       agentIndex = 0
-      agentCandidate = 0
+      agentId = undefined
+      candidateId = undefined
       controlStep = undefined
       controlParents.length = 0
       hold = undefined
@@ -241,7 +259,7 @@ async function main() {
       } else if (action === 'refreshQuota') {
         refreshQuota()
         menuIndex = undefined
-      } else if (action === 'chooseQuota' || action === 'chooseChat' || action === 'chooseAgent') {
+      } else if (action === 'chooseQuota' || action === 'chooseChat' || action === 'chooseAgent' || action === 'browsePlan') {
         openPicker(page)
       } else if (action === 'nextWaiting') {
         const ordered = visibleChats()
@@ -323,12 +341,15 @@ async function main() {
       } else if (event.type === 'wheel') {
         if (focus && page === 'Chats') {
           chatPicker.move(visibleChats(), event.delta)
+        } else if (focus && page === 'Plan') {
+          planIndex = moveSelection(planIndex, event.delta, selectedChat()?.plan?.length ?? 0)
         } else if (focus && page === 'Usage') {
           const length = currentQuota(chats, quota)?.rows.length ?? 0
           if (length) quotaCandidate = moveSelection(quotaCandidate, event.delta, length)
         } else if (focus && page === 'Agents') {
-          const length = selectedChat()?.agents?.length ?? 0
-          if (length) agentCandidate = moveSelection(agentCandidate, event.delta, length)
+          const agents = selectedChat()?.agents ?? []
+          const index = Math.max(0, agents.findIndex(agent => agent.id === candidateId))
+          if (agents.length) candidateId = agents[moveSelection(index, event.delta, agents.length)].id
         } else {
           overviewDetail = undefined
           pageIndex = cycle(pageIndex, event.delta, pages.length)
@@ -337,11 +358,10 @@ async function main() {
         const chat = selectedChat()
         if (focus) finishPicker(page, true)
         else if (page === 'Overview' && canControl() && control?.get(selectedId)?.requests.some(request => request.expiresAt > Date.now())) openControl('requests')
-        else if (page === 'Overview' && preferences.startAction === 'Cycle details' && chat && !needsAttention(chatStatus(chat, Date.now()))) {
+        else if (page === 'Overview' && preferences.startAction === 'Cycle details' && chat && !needsAttention(groupStatus(chat, Date.now()))) {
           const current = overviewDetail ?? preferences.overview
-          const showingModel = current === 'Activity' && chatStatus(chat, Date.now()) === 'Working' && !chat.step && !desktopControl?.activeTool
-          overviewDetail = nextOverviewDetail(showingModel ? 'Model' : current)
-        } else if (!(page === 'Chats' || page === 'Agents' || page === 'Usage') || !openPicker(page)) {
+          overviewDetail = nextOverviewDetail(current)
+        } else if (!(page === 'Chats' || page === 'Agents' || page === 'Usage' || page === 'Plan') || !openPicker(page)) {
           menuIndex = 0
           if (page === 'Context') activateMenu(page, menuIndex, true)
         }
@@ -383,6 +403,8 @@ async function main() {
         logoFailed = false
         motion = undefined
         motionRetryAt = 0
+        meterAnimation = undefined
+        meterFailed = false
         pill = undefined
         pillRetry = undefined
         drawDue = 0
@@ -404,30 +426,47 @@ async function main() {
         let nextTransition = Infinity
         const now = Date.now()
         if (now >= quotaDue) refreshQuota()
-        if (now >= scanDue) {
-          scanDue = now + 2000
-          try {
-            chats = await Promise.all((await scan()).map(chat => showPermission(chat, now)))
+        if (now >= scanDue && !scanRequest) {
+          scanDue = Infinity
+          scanRequest = scan().then(async found => {
+            observed = await Promise.all(found.map(chat => showPermission(chat, Date.now())))
             lastScanError = ''
-            const next = new Map(chats.map(chat => [chat.id, groupStatus(chat, now)]))
-            const changed = chats.find(chat => {
-              const status = next.get(chat.id)!
-              const prior = statuses.get(chat.id)
-              return status !== prior && (needsAttention(status) || (chat.id === selectedId && !!prior && isAlert(status)))
-            })
-            const kind = changed && next.get(changed.id)
-            if (changed && kind && isAlert(kind) && (!pendingAlert || pendingAlert.chatId)) {
-              pendingAlert = { kind, chatId: changed.id }
-            }
-            statuses = next
-          } catch (error) {
+          }).catch(error => {
             const message = (error as Error).message
             if (message !== lastScanError) console.error(`Codex chat scan unavailable: ${message}`)
             lastScanError = message
-          }
+          }).finally(() => {
+            scanRequest = undefined
+            scanDue = Date.now() + 450
+            wake()
+          })
+          if (!observed.length) await scanRequest
         }
-        const selected = selectedChat() ?? chats[0]
+        const attention = desktopControl?.attention(now) ?? new Map<string, 'Approval' | 'Question'>()
+        for (const request of control?.get(selectedId)?.requests ?? []) {
+          if (request.expiresAt > now && attention.get(request.threadId) !== 'Approval') attention.set(request.threadId, request.method === 'item/tool/requestUserInput' ? 'Question' : 'Approval')
+        }
+        chats = observed.map(chat => {
+          const live = chat.id === selectedId ? desktopControl ?? sharedControl?.get(selectedId) : undefined
+          const status = observedStatus(chat, now, attention)
+          return { ...chat, status, heading: live?.heading ?? chat.heading, plan: live?.plan ?? chat.plan, activityAt: attention.has(chat.id) ? now : chat.activityAt }
+        })
+        const auto = pageIndex === 0 && !focus && menuIndex === undefined && !controlStep && !controlRequest && !hold && !submission && !waitingForBar && canDraw()
+        const selected = follower.update(chats, selectedId, now, preferences.follow, attention, auto)
         selectChat(selected?.id)
+        playback.observe(chats, selectedId, now)
+        const nextStatuses = new Map(chats.map(chat => [chat.id, groupStatus(chat, now)]))
+        const changed = chats.find(chat => {
+          const status = nextStatuses.get(chat.id)!
+          const prior = statuses.get(chat.id)
+          return status !== prior && (needsAttention(status) || (chat.id === selectedId && !!prior && isAlert(status)))
+        })
+        const kind = changed && nextStatuses.get(changed.id)
+        if (changed && kind && isAlert(kind) && (!pendingAlert || pendingAlert.chatId)) pendingAlert = { kind, chatId: changed.id }
+        statuses = nextStatuses
+        const viewingAgent = focus && pages[pageIndex] === 'Agents' ? candidateId : agentId
+        agentIndex = Math.max(0, selected?.agents?.findIndex(agent => agent.id === viewingAgent) ?? 0)
+        if (focus && pages[pageIndex] === 'Plan' && !selected?.plan?.length) focus = false
         const live = control?.get(selectedId)
         const requests = live?.requests.filter(request => request.expiresAt > now) ?? []
         const snapshot = currentQuota(chats, quota)
@@ -447,14 +486,15 @@ async function main() {
               catch (error) { console.error(`BUSY logo unavailable: ${(error as Error).message}`); logoFailed = true }
             }
             if (!canDraw() || signal.aborted) continue
-            if (preferences.motion && !motion && !motionRequest && now >= motionRetryAt) {
+            const saved = currentPreferences()
+            const settings = displayPreferences(saved)
+            if (settings.motion && !motion && !motionRequest && now >= motionRetryAt) {
               motionData ??= motionAnimation()
               motionRequest = bar.upload(motionData, 'particles').then(path => { motion = path; wake() }).catch(error => {
                 motionRetryAt = Date.now() + 30_000
                 console.error(`BUSY background unavailable: ${error.message}`)
               }).finally(() => { motionRequest = undefined })
             }
-            const settings = currentPreferences()
             const wantedPill = settings.statusPill !== 'Off' || settings.endedSweep ? settings.statusPill : undefined
             if (wantedPill !== undefined && pill?.style !== wantedPill && !pillRequest && (pillRetry?.style !== wantedPill || now >= pillRetry.at)) {
               const generation = transportGeneration
@@ -465,6 +505,16 @@ async function main() {
                 pillRetry = { style: wantedPill, at: Date.now() + 30_000 }
                 console.error(`BUSY status pill unavailable: ${error.message}`)
               }).finally(() => { pillRequest = undefined; wake() })
+            }
+            if (settings.animateMeters && !meterAnimation && !meterRequest && !meterFailed && !pillRequest && !motionRequest) {
+              const generation = transportGeneration
+              meterRequest = bar.upload(meterResetAnimation(), 'meters').then(path => {
+                if (generation === transportGeneration) meterAnimation = path
+              }).catch(error => {
+                if (generation !== transportGeneration) return
+                meterFailed = true
+                console.error(`BUSY meter animation unavailable, using host timing: ${error.message}`)
+              }).finally(() => { meterRequest = undefined })
             }
             if (controlStep?.kind === 'review' && !currentIntent(controlStep.intent)) {
               controlStep = notice('Codex control', controlStep.scope, 'Request or chat changed')
@@ -489,13 +539,14 @@ async function main() {
             const menuEdit = setting ? { value: setting.choices[setting.index].label, previous: setting.index > 0, next: setting.index < setting.choices.length - 1 }
               : localChoice ? { value: localChoice.labels[localChoice.index], previous: localChoice.index > 0, next: localChoice.index < localChoice.labels.length - 1 } : undefined
             const ordered = visibleChats()
+            const liveTool = playback.update(selected, desktopControl?.activeTool, now, auto && !liveAttention, desktopControl?.takeStartedTools())
             const view: Dashboard = {
-              page, focus, selected, overviewDetail, chatPicker: focus && page === 'Chats' ? chatPicker.view(ordered) : undefined, chats: ordered,
-              quota: snapshot, quotaOffset: focus && page === 'Usage' ? quotaCandidate : quotaOffset, logo, motion, preferences: settings,
+              page, focus, selected, overviewDetail, planIndex, chatPicker: focus && page === 'Chats' ? chatPicker.view(ordered) : undefined, chats: ordered,
+              quota: snapshot, quotaOffset: focus && page === 'Usage' ? quotaCandidate : quotaOffset, logo, motion, meterAnimation, preferences: saved,
               pill: wantedPill !== undefined && pill?.style === wantedPill ? pill.path : undefined,
-              menuIndex: focus ? undefined : menuIndex, menuEdit, agentIndex: focus && page === 'Agents' ? agentCandidate : agentIndex,
+              menuIndex: focus ? undefined : menuIndex, menuEdit, agentIndex,
               testCue: alerts[testCueIndex], controlsOnline, controlMode, control: step && !setting ? panelFor(step, holdFeedback) : undefined,
-              liveRequests: canControl() ? requests.length : 0, liveAttention, liveTool: desktopControl?.activeTool, liveSettings: sharedControl?.get(selectedId)?.settings, now,
+              liveRequests: canControl() ? requests.length : 0, liveAttention, liveTool, liveSettings: sharedControl?.get(selectedId)?.settings, now,
             }
             const paintAt = Date.now()
             const status = dashboardStatus(view)
@@ -503,9 +554,11 @@ async function main() {
             const animationScope = passive ? `${page}:${selected?.id ?? ''}:${overviewDetail ?? ''}` : undefined
             const cue = statusCue.update(selected?.id, status, paintAt, Boolean(view.pill && passive && page === 'Overview' && !waitingForBar), settings)
             view.statusCue = cue?.section
+            view.codeStart = statusCue.codeStart
             const list = listViewport.update(paintAt, resolve => meterTransition.update(view, paintAt, resolve))
             const meters = list.result
             const animated = frontTransition.update(meters.elements, animationScope, paintAt, page === 'Overview' ? settings.statusEffect : null, statusColors[status])
+            if (frontTransition.subtitleSettledAt && liveTool && (overviewDetail ?? preferences.overview) === 'Activity') playback.settling(frontTransition.subtitleSettledAt)
             let elements = animated.elements
             nextTransition = Math.min(meters.nextAt, animated.nextAt, list.nextAt, cue?.until ?? Infinity)
             if (submission) {
@@ -547,6 +600,12 @@ async function main() {
                 waitingForBar = !await bar.draw(elements, drawOptions)
               } catch (error) {
                 if (!elements.some(element => element.type === 'animation') || !String(error).includes('BUSY draw HTTP 400')) throw error
+                if (meterAnimation && elements.some(element => element.type === 'animation' && element.path === meterAnimation)) {
+                  meterFailed = true
+                  meterAnimation = undefined
+                  console.error('BUSY cannot play the meter animation, using host timing')
+                  continue
+                }
                 logo = undefined
                 logoFailed = true
                 motion = undefined
@@ -600,7 +659,7 @@ async function main() {
     } finally {
       stop()
       await bar.clear().catch(() => undefined)
-      await Promise.allSettled([input, quotaRequest, preferenceWrite, motionRequest, pillRequest, audioRequest, controlRun, transportRequest, controlRequest])
+      await Promise.allSettled([input, scanRequest, quotaRequest, preferenceWrite, motionRequest, meterRequest, pillRequest, audioRequest, controlRun, transportRequest, controlRequest])
     }
   } finally {
     process.removeListener('SIGINT', stop)

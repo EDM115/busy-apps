@@ -1,8 +1,9 @@
 import type { ChatStatus } from './sessions.ts'
 
-export const alerts = ['Question', 'Approval', 'Ended', 'Error', 'Stopped'] as const
+export const alerts = ['Question', 'Approval', 'Ended', 'Error', 'Stopped', 'Steered'] as const
 export type Alert = typeof alerts[number]
 export const alertColors: Record<Alert, string> = {
+  Steered: '#37DFFFFF',
   Question: '#FFD000FF', Approval: '#FF1616FF', Ended: '#00E442FF', Error: '#FF28B2FF', Stopped: '#FF7700FF',
 }
 
@@ -11,6 +12,7 @@ export function isAlert(status: ChatStatus): status is Alert {
 }
 
 const melodies: Record<Alert, [hz: number, milliseconds: number][]> = {
+  Steered: [[740, 65], [0, 25], [988, 95]],
   Question: [[587, 105], [0, 38], [784, 160]],
   Approval: [[440, 90], [0, 65], [440, 90], [0, 45], [523, 145]],
   Ended: [[523, 105], [659, 105], [784, 215]],

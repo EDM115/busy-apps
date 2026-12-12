@@ -3,9 +3,10 @@ import { object, string } from './usage.ts'
 const builtInLabels: Readonly<Record<string, string>> = {
   exec: 'Code Mode',
   wait: 'Code Mode',
-  exec_command: 'Shell command',
+  exec_command: 'Terminal',
   write_stdin: 'Terminal',
   apply_patch: 'Edit files',
+  update_plan: 'Update plan',
 }
 
 export function toolLabel(name: string, namespace?: string): string {
@@ -25,7 +26,7 @@ export function itemToolLabel(item: Record<string, unknown>): string | undefined
       if (actions.length && actions.every(action => action === 'read')) return 'Read files'
       if (actions.length && actions.every(action => action === 'listFiles')) return 'List files'
       if (actions.length && actions.every(action => action === 'search')) return 'Search files'
-      return 'Shell command'
+      return 'Terminal'
     }
     case 'fileChange': return 'Edit files'
     case 'webSearch': return 'Web search'

@@ -75,8 +75,8 @@ test('the scanner groups newer nested subagent rollouts under their own root cha
   const chats = await scan()
   assert.deepEqual(chats.map(chat => chat.id), ['first', 'second', 'third'])
   assert.deepEqual(chats[0].agents, [
-    { id: 'researcher', name: 'planner/researcher', status: 'Ended', activityAt: at + 2000 },
-    { id: 'planner', name: 'planner', status: 'Tool', step: 'Code Mode', activityAt: at + 1000 },
+    { id: 'researcher', name: 'Planner/Researcher', status: 'Ended', activityAt: at + 2000 },
+    { id: 'planner', name: 'Planner', status: 'Working', activityAt: at + 1000 },
   ])
   assert.deepEqual(chats[1].agents, [{ id: 'implementer', name: 'Hopper', status: 'Working', activityAt: at }])
   assert.equal(chats[2].agents, undefined)
@@ -156,10 +156,10 @@ test('Code Mode labels come from static calls in the rollout JavaScript', async 
       const sample = "tools.write_stdin({})";
       await tools.exec_command({ cmd: "private command" });
       await tools["mcp__cua_repl__js"]({});
-      await tools.exec_command({});
+      await tools.write_stdin({});
       return sample;`,
   }, 1))
-  assert.equal((await scan())[0].step, 'Shell command / Computer use')
+  assert.equal((await scan())[0].step, 'Terminal / Computer use')
 
   await appendFile(active, line('response_item', { type: 'custom_tool_call_output', call_id: 'code' }, 2))
   for (const [id, input] of [
@@ -168,7 +168,85 @@ test('Code Mode labels come from static calls in the rollout JavaScript', async 
     ['incomplete', 'await tools.exec_command({'],
   ]) {
     await appendFile(active, line('response_item', { type: 'custom_tool_call', call_id: id, name: 'exec', input }, 3))
-    assert.equal((await scan())[0].step, 'Code Mode')
+    assert.equal((await scan())[0].step, undefined)
+    assert.equal((await scan())[0].status, 'Working')
     await appendFile(active, line('response_item', { type: 'custom_tool_call_output', call_id: id }, 4))
   }
+})
+
+test('SQLite workspace roots group moved chats, and a saved agent name takes priority over its formatted path', async t => {
+  const { scan, add, home } = await fixture(t)
+  const { DatabaseSync } = await import('node:sqlite')
+  const db = new DatabaseSync(join(home, 'state_5.sqlite'))
+  db.exec("CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT); CREATE TABLE projects (id TEXT, name TEXT); CREATE TABLE project_roots (project_id TEXT, path TEXT); INSERT INTO projects VALUES ('p', 'Busy Bar apps'); INSERT INTO project_roots VALUES ('p', '/projects/Fixture');")
+  await add('moved', { originator: 'Codex Desktop' }, 1, event('task_started'))
+  await add('worker', { thread_source: 'subagent', parent_thread_id: 'moved', agent_path: '/root/abc_123' }, 2, event('task_started'), event('plan_update', { plan: [{ status: 'in_progress', step: 'Review' }] }))
+  const [chat] = await scan()
+  assert.equal(chat.project, 'Busy Bar apps')
+  assert.equal(chat.agents?.[0].name, 'Abc 123')
+  assert.equal(chat.agents?.[0].plan?.[0].step, 'Review')
+  db.exec("INSERT INTO threads VALUES ('worker','UI audit')")
+  db.close()
+  assert.equal((await scan())[0].agents?.[0].name, 'UI audit')
+})
+
+test('one scan retains short tools, identifies saved helpers and distinguishes steering from the opening input', async t => {
+  const { scan, add } = await fixture(t)
+  const user = (text: string, offset: number) => line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text }] }, offset)
+  const call = (call_id: string, input: string) => line('response_item', { type: 'custom_tool_call', name: 'exec', call_id, input }, 2) + line('response_item', { type: 'custom_tool_call_output', call_id }, 2)
+  const path = await add('cli', { source: 'cli' }, 1, event('task_started'), user('<environment_context>...', 0), user('Start', 1),
+    call('def', "store('sh', 'async args => tools.exec_command(args)')"), call('use', "await eval(load('sh'))({})"),
+    call('plan', "await tools.update_plan({plan: [{step: 'Build', status: 'completed'}, {step: 'Test', status: 'in_progress'}]})"))
+  const [first] = await scan()
+  assert.equal(first.status, 'Working')
+  assert.deepEqual(first.recentTools?.map(item => item.name), ['Terminal', 'Update plan'])
+  assert.equal(first.plan?.[1].step, 'Test')
+  assert.equal(first.steeredAt, undefined)
+  await appendFile(path, user('Also check this', 3))
+  assert.equal((await scan())[0].steeredAt, at + 3000)
+  await appendFile(path, event('task_complete', {}, 4) + event('task_started', {}, 5) + user('Next', 6))
+  const [next] = await scan()
+  assert.equal(next.steeredAt, undefined)
+  assert.equal(next.plan, undefined)
+  assert.equal(next.recentTools, undefined)
+})
+
+test('CLI message events can signal steering without double counting a duplicate response item', async t => {
+  const { scan, add } = await fixture(t)
+  const input = line('response_item', { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Start here' }] }, 1)
+  const path = await add('cli', { source: 'cli' }, 1, event('task_started'), event('user_message', { message: 'Start here' }, 1), input)
+  assert.equal((await scan())[0].steeredAt, undefined)
+  await appendFile(path, event('user_message', { message: 'Check the CLI too' }, 3))
+  assert.equal((await scan())[0].steeredAt, at + 3000)
+})
+
+test('the activity label uses only the public summary heading, survives an opaque wrapper and resets on the next turn', async t => {
+  const { scan, add } = await fixture(t)
+  const path = await add('headings', {}, 1, event('task_started'), line('response_item', {
+    type: 'reasoning', summary: [{ type: 'summary_text', text: '**Checking the layout**\n\nExtra details' }], content: [{ text: 'Unused data' }],
+  }), line('response_item', { type: 'custom_tool_call', name: 'exec', input: 'await tools[computedName]()', call_id: 'a' }))
+  const [chat] = await scan()
+  assert.equal(chat.heading, 'Checking the layout')
+  assert.equal(chat.status, 'Working')
+  assert.equal(chat.step, undefined)
+  await appendFile(path, event('task_started', {}, 3) + line('response_item', { type: 'reasoning', summary: [{ type: 'summary_text', text: 'Paragraph without a heading' }] }, 4))
+  assert.equal((await scan())[0].heading, undefined)
+})
+
+test('cold, compressed and incremental scans retain plan updates before and inside multi-megabyte JSONL records', async t => {
+  const { scan, add } = await fixture(t)
+  const plan = Array.from({ length: 4 }, (_, i) => ({ step: 'Step ' + (i + 1), status: i < 3 ? 'completed' : 'in_progress' }))
+  const large = 'é'.repeat(1_200_000)
+  const live = await add('long', {}, 2, event('task_started'), line('response_item', { type: 'function_call', name: 'update_plan', arguments: JSON.stringify({ plan }), call_id: 'p' }), line('response_item', { type: 'function_call_output', call_id: 'p', output: large }))
+  const archived = await add('compressed', {}, 1, event('task_started'), event('plan_update', { plan, extra: large }), line('response_item', { output: large }))
+  await writeFile(archived + '.zst', zstdCompressSync(await readFile(archived)))
+  await rm(archived)
+  const chats = await scan()
+  assert.equal(chats.length, 2)
+  for (const chat of chats) assert.deepEqual(chat.plan, plan)
+  const next = event('plan_update', { plan: [{ step: 'Résumé', status: 'completed' }], extra: large }, 5)
+  await appendFile(live, next.slice(0, -1))
+  assert.deepEqual((await scan()).find(chat => chat.id === 'long')?.plan, plan)
+  await appendFile(live, '\n')
+  assert.deepEqual((await scan()).find(chat => chat.id === 'long')?.plan, [{ step: 'Résumé', status: 'completed' }])
 })

@@ -60,7 +60,7 @@ async function stateRows(home: string, ids: string[]) {
     .map(name => ({ name, version: Number(/^state_(\d+)\.sqlite$/.exec(name)?.[1]) }))
     .filter(file => Number.isFinite(file.version)).sort((a, b) => b.version - a.version)
   const threads = new Map<string, Row>()
-  const projects = new Map<string, string>()
+  const projects = new Map<string, Project>()
   if (!paths.length || !ids.length) return { threads, projects }
   const { DatabaseSync } = await import('node:sqlite')
   for (const file of paths) {
@@ -74,7 +74,13 @@ async function stateRows(home: string, ids: string[]) {
         for (const row of selected.all(JSON.stringify(ids))) if (typeof row.id === 'string') threads.set(row.id, row)
         const hasProjects = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'projects'").get()
         if (hasProjects) for (const row of db.prepare('SELECT id, name FROM projects').all()) {
-          if (typeof row.id === 'string' && typeof row.name === 'string') projects.set(row.id, row.name)
+          if (typeof row.id === 'string' && typeof row.name === 'string') projects.set(row.id, { id: row.id, name: row.name, roots: [] })
+        }
+        if (hasProjects && db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_roots'").get()) {
+          for (const row of db.prepare('SELECT project_id, path FROM project_roots').all()) {
+            const root = folder(row.path)
+            if (root && typeof row.project_id === 'string') projects.get(row.project_id)?.roots.push(root)
+          }
         }
         break
       } finally { db.close() }
@@ -91,20 +97,25 @@ export function createChatMetadata(home: string) {
     const [names, local, rows] = await Promise.all([
       index(join(home, 'session_index.jsonl')),
       desktop(join(home, '.codex-global-state.json')),
-      stateRows(home, chats.map(chat => chat.id)),
+      stateRows(home, chats.flatMap(chat => [chat.id, ...chat.agents?.map(agent => agent.id) ?? []])),
     ])
-    return chats.map(chat => {
+    const projects = [...rows.projects.values(), ...local?.projects.values() ?? []]
+    return chats.map(original => {
+      const chat = original.agents ? { ...original, agents: original.agents.map(agent => {
+        const name = string(rows.threads.get(agent.id)?.name) ?? names?.get(agent.id)
+        return name ? { ...agent, name } : agent
+      }) } : original
       const row = rows.threads.get(chat.id)
       const title = string(row?.name) ?? names?.get(chat.id) ?? string(row?.title) ?? chat.title ?? string(row?.preview)?.slice(0, 100)
-      const projectId = string(object(local?.assignments[chat.id]).projectId) ?? string(row?.project_id)
-      const projectName = projectId && (local?.projects.get(projectId)?.name ?? rows.projects.get(projectId))
+      const projectId = string(row?.project_id) ?? string(object(local?.assignments[chat.id]).projectId)
+      const projectName = projectId && (rows.projects.get(projectId)?.name ?? local?.projects.get(projectId)?.name)
       if (projectId && projectName) return { ...chat, title, project: projectName, projectKey: `project:${projectId}` }
       if (local?.projectless.has(chat.id)) return { ...chat, title, project: 'Projectless', projectKey: null }
 
       const cwd = folder(chat.cwd)
       const roots = [cwd, ...(local?.hints.map(hint => folder(hint[chat.id])) ?? [])].filter(Boolean) as string[]
       let match: { project: Project, length: number } | undefined
-      for (const project of local?.projects.values() ?? []) {
+      for (const project of projects) {
         for (const root of project.roots) {
           if (root.length > (match?.length ?? 0) && roots.some(path => path === root || path.startsWith(root + '/'))) match = { project, length: root.length }
         }

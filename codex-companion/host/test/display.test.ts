@@ -6,7 +6,7 @@ import { pages, render } from '../src/display.ts'
 import { smallWidth } from '../src/front-subtitle.ts'
 import { createFrontTransition } from '../src/front-transition.ts'
 import { createListViewport } from '../src/list-viewport.ts'
-import { createMeterTransition } from '../src/meter-transition.ts'
+import { createMeterTransition, meterResetAnimation } from '../src/meter-transition.ts'
 import { defaultPreferences, nextOverviewDetail, pageMenu, preferenceChoices } from '../src/preferences.ts'
 import type { Chat } from '../src/sessions.ts'
 import { createStatusCue, statusPillAnimation } from '../src/status-pill.ts'
@@ -45,7 +45,7 @@ test('the front shows details for each page and marks active selections', () => 
   const selected = { ...current, model: 'gpt-5.5', effort: 'high', context: { used: 172032, capacity: 262144, at: now } }
   const quota = { at: now, rows: [{ id: 'five', label: '5 hour', remaining: 78 }, { id: 'weekly', label: 'Weekly', remaining: 43, resetsAt: Math.floor(now / 1000) }] }
   const expected = [
-    ['Overview', 'Working', undefined, '5.5·high'],
+    ['Overview', 'Working', undefined, 'Thinking'],
     ['Usage', 'Weekly', '43%', /^> [A-Z][a-z]{2} \d{2}:\d{2}$/],
     ['Context', 'Context', '66%', '172K / 262K'],
     ['Chats', 'Chats', '1/1', 'Fixture'],
@@ -291,14 +291,14 @@ test('subtitle changes carry the active scroll position into an eased handoff', 
   for (let at = 2500; at < 5000; at += 100) {
     const moving = details(animation.update(frame(working), current.id, at).elements)
     const old = moving.find(element => element.text === tool.step)
-    const incoming = moving.find(element => element.text === '6.2-sol·high')
+    const incoming = moving.find(element => element.text === 'Thinking')
     if (!old || !incoming) continue
     assert(old.x < outgoing.x && incoming.x > 17)
     assert.equal(old.width, smallWidth(tool.step))
     assert.equal(incoming.x - (old.x + old.width), 7)
     paired = true
   }
-  assert(paired, 'the model should follow the entire tool label and a seven-pixel gap')
+  assert(paired, 'the activity should follow the entire tool label and a seven-pixel gap')
   assert.equal(details(animation.update(frame(working), current.id, 5000).elements)[0].x, 17)
   animation.update(frame(tool, false), current.id, 5100)
   const stationary = animation.update(frame(working, false), current.id, 5200)
@@ -352,7 +352,7 @@ test('Ended rolls changing digits within half a second and shows old chat dates 
 
 test('status pills are separate from the text effect and the one-shot green sweep', () => {
   const choices = preferenceChoices({ ...defaultPreferences, statusEffect: 'Color sweep' }, 'statusPill')
-  assert.deepEqual(choices.map(choice => choice.label), ['Off', 'By status', 'Waves', 'Edge lights', 'Code lines', 'Flowing sheen', 'Soft glow', 'Traveling rim'])
+  assert.deepEqual(choices.map(choice => choice.label), ['Off', 'By status', 'Waves', 'Edge lights', 'Code lines', 'Flowing sheen', 'Soft glow'])
   assert(choices[1].selected)
   assert(choices.every(choice => choice.preferences.statusEffect === 'Color sweep'))
   const find = (elements: ReturnType<typeof render>) => elements.find(element => element.id.startsWith('front.pill'))
@@ -380,7 +380,7 @@ test('status pills are separate from the text effect and the one-shot green swee
 test('Balanced lets the pill take over while All layers keeps the particles and active logo', () => {
   const base = { page: 'Overview', chats: [current], selected: current, quotaOffset: 0, now, pill: 'status.anim', motion: 'motion.anim', logo } as const
   const animations = (elements: ReturnType<typeof render>) => elements.filter(item => item.type === 'animation').map(item => item.id)
-  assert.deepEqual(animations(render(base)), ['front.logo.idle', 'front.pill.working'])
+  assert.deepEqual(animations(render({ ...base, preferences: { ...defaultPreferences, motionMix: 'Balanced' } })), ['front.logo.idle', 'front.pill.working'])
   assert.deepEqual(animations(render({ ...base, preferences: { ...defaultPreferences, motionMix: 'All layers' } })), ['front.motion', 'front.logo', 'front.pill.working'])
   assert.deepEqual(animations(render({ ...base, preferences: { ...defaultPreferences, statusPill: 'Off' } })), ['front.motion', 'front.logo'])
   assert.deepEqual(animations(render({ ...base, pill: undefined })), ['front.motion', 'front.logo'])
@@ -400,7 +400,7 @@ test('one-shot cues play once for the visible chat and never on its first appear
     tracker.update('other', 'Working', 1500, true, prefs)
     assert.equal(tracker.update('other', status, 1700, false, prefs), undefined)
     assert.equal(tracker.update('other', status, 1800, true, prefs), undefined)
-    const disabled = { ...defaultPreferences, statusPill: 'Off' as const }
+    const disabled = { ...defaultPreferences, statusPill: 'Off' as const, endedSweep: false }
     tracker.update('other', 'Working', 1900, true, disabled)
     assert.equal(tracker.update('other', status, 2000, true, disabled), undefined)
   }
@@ -431,7 +431,40 @@ test('front meters retract on compaction and animate quota resets without delayi
   const rising = fill(animation.update(renewed, 2100).elements)
   assert(rising && rising.height > 1 && rising.height < 14)
   assert.notDeepEqual(rising.fill_colors, ['#69DC9FFF'])
-  assert.deepEqual(fill(animation.update(renewed, 4100).elements)?.fill_colors, ['#69DC9FFF'])
+  const updated = { ...usage, quota: { at: now + 2000, rows: [{ ...usage.quota.rows[0], remaining: 99 }] } }
+  animation.update(updated, 2150)
+  const settled = animation.update(updated, 4100)
+  assert.equal(settled.nextAt, Infinity)
+  assert.deepEqual(fill(settled.elements)?.fill_colors, ['#69DC9FFF'])
+})
+
+test('one draw runs both meter resets on the Bar, and the final readings replace the players', () => {
+  const asset = meterResetAnimation()
+  assert.equal(asset[16], 60)
+  assert.equal(asset.readUInt32LE(26), 85)
+  const tracker = createMeterTransition()
+  const frame = (remaining: number, used?: number) => ({
+    page: 'Overview' as const, quotaOffset: 0, chats: [current], meterAnimation: 'meters.anim', now,
+    selected: { ...current, context: used === undefined ? undefined : { used, capacity: 100, at: now } },
+    quota: { at: now, rows: [{ id: 'five', label: '5 hour', remaining }] },
+  })
+  tracker.update(frame(10, 95), 0)
+  const reset = tracker.update(frame(100), 200)
+  const players = (elements: ReturnType<typeof render>) => elements.filter(item => item.type === 'animation')
+  assert.deepEqual(players(reset.elements).map(item => item.section), ['quota4', 'context40'])
+  for (const player of players(reset.elements)) {
+    assert(!player.loop && player.path === 'meters.anim')
+    assert(asset.includes(Buffer.from(player.section + '\0')))
+  }
+  assert(reset.nextAt >= 4200)
+  const halfway = tracker.update(frame(99), 2200)
+  assert.deepEqual(players(halfway.elements), players(reset.elements))
+  assert.equal(halfway.nextAt, reset.nextAt)
+  const final = tracker.update(frame(99), reset.nextAt)
+  assert.equal(final.nextAt, Infinity)
+  assert.equal(players(final.elements).length, 0)
+  assert(final.elements.some(item => item.id === 'front.first.value' && item.type === 'rectangle' && item.height === 14))
+  assert(!final.elements.some(item => item.id.startsWith('front.second.')))
 })
 
 test('refreshing short-lived widgets preserves scrolling labels and page changes retire obsolete widgets', async t => {
@@ -463,4 +496,38 @@ test('refreshing short-lived widgets preserves scrolling labels and page changes
   assert(requests[2].elements.some(element => element.id === 'front.first.value' && element.display_until === '1'))
   assert(requests[2].elements.some(element => element.id === 'back.title' && !element.display_until))
   assert(!requests[2].elements.some(element => element.id === 'front.bg' || element.id === 'front.logo'))
+})
+
+test('Activity shows a short heading between tools and leaves model information on its own detail', () => {
+  const selected = { ...current, heading: 'Checking colors', model: 'gpt-6.2-sol' }
+  const base = { page: 'Overview', selected, chats: [selected], now, quotaOffset: 0 } as const
+  const label = (view: Parameters<typeof render>[0]) => render(view).find(item => item.id === 'front.detail' && item.type === 'text')
+  assert.equal((label(base) as { text: string }).text, 'Checking colors')
+  assert.equal((label({ ...base, liveTool: 'Terminal' }) as { text: string }).text, 'Terminal')
+  assert.equal((label({ ...base, overviewDetail: 'Model' }) as { text: string }).text, '6.2-sol')
+})
+
+test('Code lines vary the start without re-uploading and retain a full minute of frames at every offset', () => {
+  const asset = statusPillAnimation('By status')
+  assert.deepEqual(asset, statusPillAnimation('By status'))
+  const starts: number[] = []
+  for (let offset = 34; offset < 34 + asset.readUInt32LE(18);) {
+    const end = asset.indexOf(0, offset + 12)
+    if (/^tool\d*$/.test(asset.toString('ascii', offset + 12, end))) {
+      const first = asset.readUInt32LE(offset)
+      assert(asset.readUInt32LE(offset + 4) + 1 - first >= 60 * 60)
+      const position = asset.readUInt32LE(offset + 8)
+      assert.equal(asset[position], 0x11)
+      starts.push(position)
+    }
+    offset = end + 1
+  }
+  assert.equal(new Set(starts).size, 16)
+  const tracker = createStatusCue()
+  tracker.update('first', 'Tool', 0, true, defaultPreferences)
+  const start = tracker.codeStart
+  tracker.update('first', 'Tool', 400, true, defaultPreferences)
+  assert.equal(tracker.codeStart, start)
+  tracker.update('second', 'Tool', 410, true, defaultPreferences)
+  assert.notEqual(tracker.codeStart, start)
 })

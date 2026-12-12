@@ -6,9 +6,11 @@ import { createConnection, createServer, type Socket } from 'node:net'
 import { join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { isDeepStrictEqual } from 'node:util'
+import { updateHeading, type SummaryState } from './activity-heading.ts'
 import type { CodexRequest } from './app-server.ts'
 import { approvalChoices, questionPicker } from './control.ts'
 import { itemToolLabel } from './tool-activity.ts'
+import { readPlan, type PlanStep } from './plan.ts'
 import { number, object } from './usage.ts'
 
 type RequestId = CodexRequest['id']
@@ -16,7 +18,9 @@ type Prompt = { token: number, request: CodexRequest }
 type Selection = { threadId?: string, revision: number }
 type DesktopPeer = Selection & { last?: string }
 type PendingReply = { request: CodexRequest, finish: (ok: boolean) => void }
-type ObservedTurn = { id: string | null, expiresAt: number, tools: Map<string, string> }
+
+type ObservedTurn = SummaryState & { id: string | null, expiresAt: number, tools: Map<string, string>, plan?: PlanStep[] }
+type Attention = { threadId: string, status: 'Approval' | 'Question', expiresAt: number }
 
 const COMMAND = 'item/commandExecution/requestApproval'
 const FILE = 'item/fileChange/requestApproval'
@@ -183,12 +187,15 @@ export async function openDesktopRelay(codexHome: string, sendToCodex: (message:
   let token = 0
 
   function publish(): void {
+    const attention = [...prompts.values()].map(({ request }) => ({
+      threadId: request.threadId, status: request.method === QUESTION ? 'Question' : 'Approval', expiresAt: request.expiresAt,
+    }))
     for (const [socket, peer] of peers) {
       if (peer.revision < 0) continue
       const requests = peer.threadId ? [...prompts.values()].filter(prompt => prompt.request.threadId === peer.threadId) : []
       const turn = peer.threadId ? turns.get(peer.threadId) : undefined
       const tool = turn ? [...turn.tools.values()].at(-1) : undefined
-      const frame = JSON.stringify({ type: 'snapshot', revision: peer.revision, threadId: peer.threadId, requests, tool })
+      const frame = JSON.stringify({ type: 'snapshot', revision: peer.revision, threadId: peer.threadId, requests, tool, attention, plan: turn?.plan, heading: turn?.heading })
       if (peer.last !== frame && sendFrame(socket, frame)) peer.last = frame
     }
   }
@@ -206,7 +213,7 @@ export async function openDesktopRelay(codexHome: string, sendToCodex: (message:
     }
     for (const [id, turn] of turns) if (turn.expiresAt <= now) {
       turns.delete(id)
-      if (turn.tools.size) changed = true
+      if (turn.tools.size || turn.plan || turn.heading) changed = true
     }
     prune(completed, now)
     prune(retired, now)
@@ -305,14 +312,23 @@ export async function openDesktopRelay(codexHome: string, sendToCodex: (message:
         const turnId = bounded(object(params.turn).id)
         const scope = JSON.stringify([threadId, turnId])
         const status = object(params.status).type
-        if (method === 'item/started' || method === 'item/completed') {
+        if (method === 'turn/plan/updated') {
+          const plan = readPlan(params.plan)
+          const planTurn = bounded(params.turnId)
+          if (!plan || !planTurn || (turns.has(threadId) && active !== planTurn) || completed.has(JSON.stringify([threadId, planTurn]))) return
+          setTurn(threadId, planTurn, now).plan = plan
+        } else if (method === 'item/reasoning/summaryTextDelta' || method === 'item/completed' && object(params.item).type === 'reasoning') {
+          const itemTurnId = bounded(params.turnId)
+          if (!itemTurnId || (turns.has(threadId) && active !== itemTurnId) || completed.has(JSON.stringify([threadId, itemTurnId]))) return
+          if (!updateHeading(setTurn(threadId, itemTurnId, now), method, params)) return
+        } else if (method === 'item/started' || method === 'item/completed') {
           const itemTurnId = bounded(params.turnId)
           const item = object(params.item)
           const itemId = bounded(item.id)
           if (!itemTurnId || !itemId || (turns.has(threadId) && active !== itemTurnId) || completed.has(JSON.stringify([threadId, itemTurnId]))) return
           if (method === 'item/started') {
             const label = itemToolLabel(item)
-            if (!label) return
+            if (!label || label === 'Code Mode') return
             const { tools } = setTurn(threadId, itemTurnId, now)
             if (tools.size === MAX_ACTIVE_TOOLS && !tools.has(itemId)) {
               const oldest = tools.keys().next()
@@ -371,6 +387,10 @@ export class DesktopControl {
   #selection: Selection = { revision: 0 }
   #requests = new Map<RequestId, Prompt>()
   #activeTool?: string
+  #started: string[] = []
+  #attention: Attention[] = []
+  #plan?: PlanStep[]
+  #heading?: string
   #nextReply = 0
   #pending = new Map<number, PendingReply>()
 
@@ -381,6 +401,18 @@ export class DesktopControl {
 
   get connected(): boolean { return this.#socket?.writable === true && !this.#socket.destroyed }
   get activeTool(): string | undefined { return this.connected ? this.#activeTool : undefined }
+  get heading() { return this.connected ? this.#heading : undefined }
+  get plan() { return this.connected ? this.#plan : undefined }
+
+  takeStartedTools() { return this.#started.splice(0) }
+
+  attention(now: number) {
+    const pending = new Map<string, Attention['status']>()
+    if (this.connected) for (const item of this.#attention) {
+      if (item.expiresAt > now && pending.get(item.threadId) !== 'Approval') pending.set(item.threadId, item.status)
+    }
+    return pending
+  }
 
   select(threadId?: string): void {
     if (threadId === this.#selection.threadId) return
@@ -441,6 +473,7 @@ export class DesktopControl {
         if (abort) signal.removeEventListener('abort', abort)
         if (socket && this.#socket === socket) {
           this.#socket = undefined
+          this.#attention = []
           this.#reset()
         }
       }
@@ -455,6 +488,9 @@ export class DesktopControl {
   #reset(): void {
     this.#requests.clear()
     this.#activeTool = undefined
+    this.#started.length = 0
+    this.#plan = undefined
+    this.#heading = undefined
     for (const reply of this.#pending.values()) reply.finish(false)
     this.#changed()
   }
@@ -484,9 +520,24 @@ export class DesktopControl {
       }
       const tool = bounded(message.tool, 80)
       const toolChanged = tool !== this.#activeTool
+      if (tool && toolChanged) {
+        if (this.#started.length >= 64) this.#started.shift()
+        this.#started.push(tool)
+      }
+      const attention: Attention[] = []
+      if (Array.isArray(message.attention)) for (const entry of message.attention.slice(0, MAX_REQUESTS)) {
+        const { threadId, status, expiresAt } = object(entry)
+        if (typeof threadId === 'string' && (status === 'Approval' || status === 'Question') && typeof expiresAt === 'number') attention.push({ threadId, status, expiresAt })
+      }
+      const plan = readPlan(message.plan)
+      const heading = bounded(message.heading, 90)
+      const contextChanged = heading !== this.#heading || !isDeepStrictEqual(attention, this.#attention) || !isDeepStrictEqual(plan, this.#plan)
+      this.#heading = heading
+      this.#attention = attention
+      this.#plan = plan
       this.#requests = current
       this.#activeTool = tool
-      if (toolChanged || current.size !== previous.size || [...current].some(([id, prompt]) => previous.get(id) !== prompt)) this.#changed()
+      if (contextChanged || toolChanged || current.size !== previous.size || [...current].some(([id, prompt]) => previous.get(id) !== prompt)) this.#changed()
     }
   }
 }

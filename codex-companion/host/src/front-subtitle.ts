@@ -107,5 +107,5 @@ export function createFrontSubtitle() {
     return { elements, nextAt }
   }
 
-  return { reset, update }
+  return { reset, update, get settledAt() { return current?.since } }
 }

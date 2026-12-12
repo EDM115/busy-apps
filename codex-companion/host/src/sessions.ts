@@ -1,19 +1,20 @@
 import { createReadStream } from 'node:fs'
-import { readdir, stat, open } from 'node:fs/promises'
+import { readdir, stat } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import { createZstdDecompress } from 'node:zlib'
+import { activityHeading } from './activity-heading.ts'
 import { createChatMetadata } from './chat-metadata.ts'
 import { codeModeLabel } from './code-mode.ts'
+import { readPlan, type PlanStep } from './plan.ts'
 import { toolLabel } from './tool-activity.ts'
 import { normalizeQuota, number, object, string, type QuotaSample } from './usage.ts'
 
 const MAX_SESSIONS = 24
-const MAX_READ = 2 * 1024 * 1024
-const MAX_HEADER = 512 * 1024
 const ACTIVE_FOR_MS = 5 * 60 * 1000
 
-export type ChatStatus = 'Idle' | 'Working' | 'Tool' | 'Question' | 'Approval' | 'Ended' | 'Stopped' | 'Error' | 'Stale'
+export type ChatStatus = 'Idle' | 'Working' | 'Tool' | 'Steered' | 'Question' | 'Approval' | 'Ended' | 'Stopped' | 'Error' | 'Stale'
 export type AgentProgress = {
+  plan?: PlanStep[]
   id: string
   name: string
   status: ChatStatus
@@ -21,6 +22,10 @@ export type AgentProgress = {
   activityAt: number
 }
 export type Chat = {
+  heading?: string
+  steeredAt?: number
+  recentTools?: { id: string, name: string, at: number }[]
+  plan?: PlanStep[]
   id: string
   project: string
   projectKey?: string | null
@@ -45,6 +50,8 @@ export type Chat = {
 }
 
 type Session = {
+  userSource?: 'event_msg' | 'response_item'
+  helpers?: Map<string, string>
   chat: Chat
   offset: number
   size: number
@@ -70,7 +77,7 @@ type RolloutFile = {
 type ReadableRollout = RolloutFile & { rollout: Rollout }
 
 export function chatStatus(chat: Pick<Chat, 'status' | 'activityAt'>, now: number): ChatStatus {
-  const active = ['Working', 'Tool', 'Question', 'Approval'].includes(chat.status)
+  const active = ['Working', 'Tool', 'Steered', 'Question', 'Approval'].includes(chat.status)
   return active && now - chat.activityAt > ACTIVE_FOR_MS ? 'Stale' : chat.status
 }
 
@@ -104,6 +111,14 @@ function updateTools(session: Session) {
   session.chat.step = tool?.name
 }
 
+function userInput(session: Session, source: Session['userSource'], at: number) {
+  // Some CLI versions record both forms for the same input, count only one stream per turn
+  if (session.userSource && session.userSource !== source) return
+  const { chat } = session
+  if ((session.userSource || chat.recentTools?.length) && (chat.status === 'Working' || chat.status === 'Tool')) chat.steeredAt = at
+  session.userSource = source
+}
+
 function consume(session: Session, event: Record<string, unknown>) {
   const chat = session.chat
   const payload = object(event.payload)
@@ -119,6 +134,11 @@ function consume(session: Session, event: Record<string, unknown>) {
       case 'thread_name_updated': chat.title = string(payload.thread_name ?? payload.name) ?? chat.title; break
       case 'thread_settings_applied': recordSettings(chat, object(payload.thread_settings)); break
       case 'task_started': case 'turn_started':
+        session.userSource = undefined
+        chat.steeredAt = undefined
+        chat.plan = undefined
+        chat.heading = undefined
+        chat.recentTools = undefined
         session.tools.clear()
         updateTools(session)
         chat.turnId = string(payload.turn_id) ?? chat.turnId
@@ -146,6 +166,12 @@ function consume(session: Session, event: Record<string, unknown>) {
         chat.status = 'Question'
         chat.step = undefined
         break
+      case 'user_message':
+        userInput(session, 'event_msg', at)
+        break
+      case 'plan_update': case 'plan_updated': case 'turn_plan_updated':
+        chat.plan = readPlan(payload.plan) ?? chat.plan
+        break
       case 'context_compacted': chat.context = undefined; break
       case 'token_count': {
         const info = object(payload.info)
@@ -158,6 +184,15 @@ function consume(session: Session, event: Record<string, unknown>) {
       }
     }
   } else if (event.type === 'response_item') {
+    if (payload.type === 'reasoning') chat.heading = activityHeading(payload.summary) ?? chat.heading
+    if (payload.type === 'message' && payload.role === 'user' && Array.isArray(payload.content)) {
+      const input = payload.content.some(part => {
+        if (object(part).type === 'input_image') return true
+        const text = string(object(part).text)?.trim()
+        return text && !/^(?:# AGENTS\.md instructions|<environment_context>|<hook_prompt|<turn_aborted>|<subagent_notification>)/.test(text)
+      })
+      if (input) userInput(session, 'response_item', at)
+    }
     const id = string(payload.call_id)
     const name = string(payload.name)
     if (id && name && (payload.type === 'function_call' || payload.type === 'custom_tool_call')) {
@@ -165,7 +200,15 @@ function consume(session: Session, event: Record<string, unknown>) {
       const label = toolLabel(name, string(payload.namespace))
       const codeMode = label === 'Code Mode' && (name === 'exec' || name === 'functions.exec')
       const source = codeMode ? string(payload.input) ?? string(parse(string(payload.arguments) ?? '').code) : undefined
-      session.tools.set(id, { status: question ? 'Question' : 'Tool', name: codeModeLabel(source) ?? label })
+      if (name === 'update_plan' || name === 'functions.update_plan') {
+        chat.plan = readPlan(parse(string(payload.arguments ?? payload.input) ?? '').plan) ?? chat.plan
+      }
+      const nested = source && codeModeLabel(source, plan => { chat.plan = plan }, session.helpers ??= new Map())
+      const activity = nested ?? label
+      if (activity !== 'Code Mode') {
+        if (!question) chat.recentTools = [...(chat.recentTools ?? []).slice(-63), { id, name: activity, at }]
+        session.tools.set(id, { status: question ? 'Question' : 'Tool', name: activity })
+      }
       if (session.tools.size > 64) session.tools.delete(session.tools.keys().next().value!)
       updateTools(session)
     } else if (id && (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output') && session.tools.delete(id)) {
@@ -192,7 +235,7 @@ function parseRollout(header: Buffer, offset: number): Rollout | null {
   const agentPath = string(metadata.agent_path) ?? string(spawn.agent_path)
   const nickname = string(metadata.agent_nickname) ?? string(spawn.agent_nickname)
   const role = string(metadata.agent_role ?? metadata.agent_type) ?? string(spawn.agent_role ?? spawn.agent_type)
-  const name = agentPath?.replace(/^\/root\//, '') || nickname || role || 'Subagent'
+  const name = agentPath?.replace(/^\/root\//, '').split('/').map(part => part.replaceAll('_', ' ').replace(/^./, c => c.toUpperCase())).join('/') || nickname || role || 'Subagent'
   const bornAt = Date.parse(string(metadata.timestamp ?? first.timestamp) ?? '')
   return {
     offset,
@@ -214,90 +257,48 @@ async function* decodedChunks(path: string, size: number): AsyncGenerator<Buffer
   }
 }
 
-async function readCompressedHeader(path: string, size: number): Promise<Rollout | null | undefined> {
-  const header: Buffer[] = []
-  let length = 0
-  try {
-    for await (const chunk of decodedChunks(path, size)) {
-      const end = chunk.indexOf(10)
-      if (end >= 0 && length + end < MAX_HEADER) {
-        return parseRollout(Buffer.concat([...header, chunk.subarray(0, end)], length + end), length + end + 1)
+// Only complete JSONL records advance the byte offset, including when a UTF-8 character spans two chunks
+async function* records(path: string, size: number, compressed: boolean, start = 0) {
+  if (!compressed && start >= size) return
+  const chunks = compressed ? decodedChunks(path, size) : createReadStream(path, { start, end: size - 1 })
+  const parts: Buffer[] = []
+  let position = compressed ? 0 : start
+  for await (const chunk of chunks) {
+    let cursor = 0
+    for (let end = chunk.indexOf(10); end >= 0; end = chunk.indexOf(10, cursor)) {
+      const offset = position + end + 1
+      if (offset > start) {
+        const part = chunk.subarray(cursor, end)
+        const line = parts.length ? Buffer.concat([...parts, part]) : part
+        yield { line, offset }
       }
-      length += chunk.length
-      if (length >= MAX_HEADER) return null
-      header.push(chunk)
+      parts.length = 0
+      cursor = end + 1
     }
-  } catch {
-    // The rollout may be mid-replacement or its compressed stream may be damaged
-    return
+    if (cursor < chunk.length) parts.push(chunk.subarray(cursor))
+    position += chunk.length
   }
 }
 
-async function readRollout(path: string, size: number): Promise<Rollout | null | undefined> {
-  const file = await open(path, 'r').catch(() => undefined)
-  if (!file) return
+async function readRollout(path: string, size: number, compressed: boolean): Promise<Rollout | null | undefined> {
   try {
-    let header = Buffer.alloc(Math.min(size, 16 * 1024))
-    const { bytesRead } = await file.read(header, 0, header.length, 0)
-    let end = header.subarray(0, bytesRead).indexOf(10)
-    if (end < 0 && size > header.length) {
-      header = Buffer.alloc(Math.min(size, MAX_HEADER))
-      const full = await file.read(header, 0, header.length, 0)
-      end = header.subarray(0, full.bytesRead).indexOf(10)
-    }
-    if (end < 0) return size >= MAX_HEADER ? null : undefined
-    return parseRollout(header.subarray(0, end), end + 1)
-  } finally {
-    await file.close()
-  }
-}
-
-function consumeTail(session: Session, data: Buffer, start: number) {
-  const first = start === session.offset ? 0 : data.indexOf(10) + 1
-  const last = data.lastIndexOf(10)
-  if (last >= 0 && first <= last) {
-    for (const line of data.toString('utf8', first, last).split('\n')) consume(session, parse(line))
-  }
-  if (last >= 0) session.offset = start + last + 1
-}
-
-async function readCompressedSession(entry: ReadableRollout, session: Session) {
-  const chunks: Buffer[] = []
-  let length = 0
-  let buffered = 0
-  try {
-    for await (const chunk of decodedChunks(entry.path, entry.size)) {
-      chunks.push(chunk)
-      length += chunk.length
-      buffered += chunk.length
-      while (buffered - chunks[0].length >= MAX_READ) buffered -= chunks.shift()!.length
-    }
-  } catch {
-    return
-  }
-  if (length < session.offset) return
-  const start = Math.max(session.offset, length - MAX_READ)
-  const data = Buffer.concat(chunks, buffered).subarray(start - (length - buffered))
-  consumeTail(session, data, start)
-  entry.session = session
+    for await (const { line, offset } of records(path, size, compressed)) return parseRollout(line, offset)
+  } catch { /* The rollout can disappear or be replaced while scanning */ }
 }
 
 async function readSession(entry: ReadableRollout) {
-  const { path, size, rollout } = entry
+  const { path, size, rollout, compressed } = entry
   if (entry.session?.size === size) return
-  const session = entry.session ?? { offset: rollout.offset, size, tools: new Map(), chat: { ...rollout.chat } }
-  if (entry.compressed) return readCompressedSession(entry, session)
-  const file = await open(path, 'r').catch(() => undefined)
-  if (!file) return
+  const session: Session = entry.session ?? { offset: rollout.offset, size, tools: new Map(), chat: { ...rollout.chat } }
   try {
-    const start = Math.max(session.offset, size - MAX_READ)
-    const tail = Buffer.alloc(Math.max(0, size - start))
-    const { bytesRead } = await file.read(tail, 0, tail.length, start)
-    consumeTail(session, tail.subarray(0, bytesRead), start)
+    for await (const { line, offset } of records(path, size, compressed, session.offset)) {
+      consume(session, parse(line.toString('utf8')))
+      session.offset = offset
+    }
     session.size = size
     entry.session = session
-  } finally {
-    await file.close()
+  } catch (error) {
+    if (!compressed && (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
 }
 
@@ -335,7 +336,7 @@ export function createSessionScanner(root: string) {
         const compressed = path.endsWith('.zst')
         const old = previous.get(path)
         const cached = old && inode === old.inode && ((!compressed && size > old.size) || (size === old.size && mtime === old.mtime)) ? old : undefined
-        const rollout = cached?.rollout !== undefined ? cached.rollout : await (compressed ? readCompressedHeader(path, size) : readRollout(path, size))
+        const rollout = cached?.rollout !== undefined ? cached.rollout : await readRollout(path, size, compressed)
         files.set(path, { path, compressed, size, mtime, inode, rollout, session: cached?.session })
       }))
     }
@@ -373,8 +374,8 @@ export function createSessionScanner(root: string) {
       const agents = children.flatMap(child => {
         const name = child.rollout.agent?.name
         if (!name) return []
-        const { id, status, step, activityAt } = child.session?.chat ?? child.rollout.chat
-        return [{ id, name, status, activityAt, ...(step && { step }) }]
+        const { id, status, step, activityAt, plan } = child.session?.chat ?? child.rollout.chat
+        return [{ id, name, status, activityAt, ...(step && { step }), ...(plan && { plan }) }]
       })
       return [{ ...chat, ...(agents.length > 0 && { agents }) }]
     }))

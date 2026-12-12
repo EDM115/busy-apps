@@ -90,7 +90,9 @@ export class BusyBar {
     const headers = { ...barHeaders(authenticate ? this.#token : undefined), ...content }
     // Firmware 1.5.1 pads Content-Length, which Node's fetch can fail to read
     return new Promise<{ status: number, ok: boolean, body: string }>((resolve, reject) => {
-      const request = send(url, { method, headers, signal: AbortSignal.timeout(3500) }, response => {
+      // Allow large animation uploads to finish on Wi-Fi without slowing retries for ordinary draws
+      const timeout = body instanceof Uint8Array ? 3500 + Math.ceil(body.byteLength / 128) : 3500
+      const request = send(url, { method, headers, signal: AbortSignal.timeout(timeout) }, response => {
         const status = response.statusCode ?? 0
         let reply = ''
         response.setEncoding('utf8')

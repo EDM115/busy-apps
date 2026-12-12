@@ -105,5 +105,5 @@ export function createFrontTransition() {
     return { elements: updated, nextAt }
   }
 
-  return { reset, update }
+  return { reset, update, get subtitleSettledAt() { return subtitle.settledAt } }
 }

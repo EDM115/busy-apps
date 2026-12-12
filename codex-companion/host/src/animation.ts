@@ -1,4 +1,4 @@
-type Section = { name: string, frames: Iterable<Uint32Array> }
+type Section = { name: string, frames: Iterable<Uint32Array>, windows?: { count: number, stride: number } }
 
 function encodeFrame(pixels: Uint32Array, alpha: boolean): Buffer {
   const runs: number[] = []
@@ -28,7 +28,7 @@ export function encodeAnimation({ width, height, fps, sections, alpha = false }:
   const frames: Buffer[] = []
   const index: Buffer[] = []
   const header = Buffer.alloc(34)
-  const names = ['default', ...sections.map(section => section.name)]
+  const names = ['default', ...sections.flatMap(({ name, windows }) => Array.from({ length: windows?.count ?? 1 }, (_, i) => i ? name + i : name))]
   const indexSize = names.reduce((size, name) => size + 12 + name.length + 1, 0)
   const frameStart = header.length + indexSize
   let frameBytes = 0
@@ -45,14 +45,22 @@ export function encodeAnimation({ width, height, fps, sections, alpha = false }:
 
   for (const section of sections) {
     const start = frames.length
-    const offset = frameStart + frameBytes
+    const offsets: number[] = []
+    const { count, stride } = section.windows ?? { count: 1, stride: 1 }
     for (const pixels of section.frames) {
+      if (offsets.length < count && frames.length - start === offsets.length * stride) offsets.push(frameStart + frameBytes)
       const frame = encodeFrame(pixels, alpha)
       frames.push(frame)
       frameBytes += frame.length
       largestPayload = Math.max(largestPayload, frame.length - 5)
     }
-    index.push(record(section.name, start, frames.length - 1, offset))
+    // Overlapping sections let the player start at different points without duplicating whole loops
+    const length = frames.length - start - (count - 1) * stride
+    if (length <= 0 || offsets.length !== count) throw new Error('Invalid animation window')
+    for (let i = 0; i < count; i++) {
+      const first = start + i * stride
+      index.push(record(names[index.length + 1], first, first + length - 1, offsets[i]))
+    }
   }
 
   // The firmware requires a default section, even when the caller uses a named section

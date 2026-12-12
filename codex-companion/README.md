@@ -3,9 +3,10 @@ Codex activity, usage, and context for the BUSY Bar over USB or Wi-Fi. On macOS,
 
 | On the Bar | What you can see or do |
 | --- | --- |
-| [Overview](#overview) | Follow the selected chat, see its current tool and model, check for requests, or see when it finished |
+| [Overview](#overview) | Follow running chats, see tool calls and steering, and switch to pending requests |
 | [Usage](#usage) and [Context](#context) | Browse quota windows and reset times, or see how much of a chat’s context is in use |
 | [Chats](#chats) and [Agents](#agents) | Browse named chats by project and see delegated agent activity |
+| [Plan](#plan) | Check progress and browse the steps Codex reported for this turn |
 | [Settings](#settings) | Pick front-display effects and alert cues, or edit the Codex model, thinking level, and speed on a shared server |
 | [Codex controls](#control-a-shared-codex-chat) | Answer multiple-choice questions, review approvals, and stop a shared-server turn |
 | [Browser preview](#browser-preview) | Watch both screens live and switch the front between LEDs and raw pixels |
@@ -81,7 +82,7 @@ You can still answer in the original client. Once that request resolves, the com
 | Physical control | Action |
 | --- | --- |
 | Rotate the wheel | Cycle through dashboard pages. In menus, move the row highlight or change the highlighted value. In a review, move one page per turn |
-| Press **Start** | On Overview, open a live request or cycle the front details. On other panes, pick a quota window, chat, or agent, edit the Context display, or open Settings. Inside a menu, select or confirm |
+| Press **Start** | On Overview, open a live request or cycle the front details. On other panes, choose a quota window or chat, inspect an agent, browse plan steps, edit the Context display, or open Settings. Inside a menu, select or confirm |
 | Press the wheel (**OK**) | Open the current pane’s options. Inside a menu or picker, select or confirm |
 | Press **Back** | Go back one level, discard an edit, or return to Overview from a dashboard page |
 | Hold **Start** and release | Send a Codex action from its final review page |
@@ -100,7 +101,8 @@ flowchart LR
     Usage <-->|Wheel| Context
     Context <-->|Wheel| Chats
     Chats <-->|Wheel| Agents
-    Agents <-->|Wheel| Settings
+    Agents <-->|Wheel| Plan
+    Plan <-->|Wheel| Settings
     Settings <-->|Wheel wraps| Overview
 ```
 
@@ -115,9 +117,9 @@ flowchart TD
     Menu -->|"Start or OK on a setting"| Value["Same menu · wheel changes the highlighted value"]
     Value -->|"Start or OK · apply, or Back · discard"| Menu
     Value -->|"Shared Codex setting · Start or OK"| Review["Review before saving to Codex"]
-    Menu -->|"Choose quota, chat, or agent"| Picker["Picker · wheel highlights vertical rows"]
+    Menu -->|"Choose quota or chat, inspect agents or browse steps"| Picker["Picker · wheel highlights vertical rows"]
     Menu -->|"Refresh quota or Next waiting"| Page
-    Page -->|"Start in Usage, Chats, or Agents"| Shortcut["Pane picker · wheel highlights"]
+    Page -->|"Start in Usage, Chats, Agents, or Plan"| Shortcut["Pane picker · wheel highlights"]
     Page -->|"Start in Context"| DirectEdit["Token count format · wheel changes value"]
     Picker -->|"Start or OK · apply"| Menu
     Picker -->|"Back · discard highlight"| Menu
@@ -144,16 +146,17 @@ flowchart TD
 
 | Pane options | Available actions |
 | --- | --- |
-| Overview | Set the default front detail and toggle the background. When controls are connected, review requests. Shared control also offers turn interruption |
+| Overview | Set the default front detail and toggle particles. When controls are connected, review requests. Shared control also offers turn interruption |
 | Usage | Choose a quota window, switch the front between local time and time left, or refresh quota immediately |
 | Context | Switch the front token counts between compact and exact |
-| Chats | Choose Projects or Projectless, browse named chats, jump to the next waiting chat, or sort by recency or chat title |
-| Agents | Browse the selected chat’s delegated agents |
-| Settings | Choose the menu style, Overview Start action, text scrolling, title effect, status pill, Ended sweep, background, motion mix, sounds, and lights. Pick a **Test cue**, then select **Play cue** to audition it. With shared control enabled, choose Codex settings for later turns |
+| Chats | Choose Projects or Projectless, browse named chats, jump to the next waiting chat, sort by recency or chat title, or change which chats to follow |
+| Agents | Inspect a delegated agent’s current tool, plan or last activity |
+| Plan | Browse completed, current and pending steps for the selected chat |
+| Settings | Choose the menu style, Overview Start action, motion mix, animation layers, sounds, and lights. Pick a **Test cue**, then select **Play cue** to audition it. With shared control enabled, choose Codex settings for later turns |
 
 ![Settings menu with the Test cue value highlighted for editing](screenshots/start-menu.png)
 
-[See the options available on all six panes](screenshots/pane-options.png)
+[See the options available on all seven panes](screenshots/pane-options.png)
 
 ## Screen guide
 
@@ -163,8 +166,9 @@ These captures use a BUSY Bar with sample chats, requests, and quota values. The
 
 ![Ended with a dated chat, still Codex logo, status pill, and two vertical meters](screenshots/overview-ended.png)
 
-Press **Start** to cycle through Activity, Model, Usage, Context, Agents, and Chat on the front. The rear stays on the selected chat’s summary. Activity skips the extra Model step when it already shows the model during work. **Back**, changing panes, or selecting another chat restores the default you chose under **Overview → OK → Home detail**. Set **Settings → Overview Start → Open menu** to use Start as a menu shortcut.
+Press **Start** to cycle through Activity, Model, Usage, Context, Agents, and Chat on the front. The rear stays on the selected chat’s summary. During work, Activity shows a tool name, the latest short heading from Codex’s public activity summary, or **Thinking**. Model shows the model and effort separately. **Back**, changing panes, or selecting another chat restores the default you chose under **Overview → OK → Home detail**. Set **Settings → Overview Start → Open menu** to use Start as a menu shortcut.
 
+**Chats → OK → Follow chats** defaults to **Auto**. Overview rotates among running chats about every eight seconds. A chat waiting for input takes priority, with live requests first. Once that request clears, Overview moves to the next waiting chat. Browsing a menu, another pane, or a request review pauses automatic switching. **Waiting only** keeps the chosen chat until another needs attention. **Manual** leaves switching to you. If the selected chat disappears, the companion falls back to a recent chat.  
 Live questions and approvals take priority over cycling. **Start: view** opens a request on the Bar. **Open Codex** directs you to the owning client. The vertical meters show remaining quota, with context used as the second meter when a second quota window is unavailable.
 
 [See all six front details with the same rear summary](screenshots/overview-details.png)
@@ -179,34 +183,37 @@ Choose **Settings → Status effect** for **Scramble** (default), **Color sweep*
 
 [See all four effects on Question, Approval, and Stopped](screenshots/status-attention.gif)
 
-**Settings → Status pill → By status** selects a background for each state. Working uses layered blue waves, Tool animates short teal lines, Question breathes amber, and Approval moves red light along the edges. Stopped slows to an amber resting state and Error pulses red once. Idle and Stale use steady muted edges. **Ended sweep** adds one green pass on completion, including with pills switched off.
+**Settings → Status pill → By status** selects a background for each state. Working uses layered blue waves, Tool writes teal lines with a white cursor and scrolls them upward, Steered shows a cyan sheen, Question breathes amber, and Approval moves red light along the edges. Stopped slows to an amber resting state and Error pulses red once. Idle and Stale use steady muted edges. **Ended sweep** is on by default. It runs one green pass across the pill when the visible chat finishes, or above the title when pills are off. Saved settings take precedence over defaults.
 
-![By status backgrounds on the nine Overview states, with Ended sweep enabled](screenshots/by-status.gif)
+![By status backgrounds on the ten Overview states, with Ended sweep enabled](screenshots/by-status.gif)
 
-**By status** is the default when no pill preference has been saved. You can also select **Waves**, **Edge lights**, **Code lines**, **Flowing sheen**, **Soft glow**, **Traveling rim**, or **Off** independently of the title effect. The six individual styles loop for Working, Tool, Question, and Approval, then settle for other states.
+**By status** is the default when no pill preference has been saved. You can also select **Waves**, **Edge lights**, **Code lines**, **Flowing sheen**, **Soft glow**, or **Off** independently of the title effect. The five individual styles loop for Working, Tool, Steered, Question, and Approval, then settle for other states. A saved Traveling rim setting now uses Edge lights. Code lines uses 128 generated rows with varied indentation, lengths and gaps. Each activation picks a starting point at random. The 64-second loop runs on the Bar.
 
-![Six selectable pill styles on Working](screenshots/pill-styles.gif)
+![Five selectable pill styles and Off on Working](screenshots/pill-styles.gif)
 
-[Compare Off, Flowing sheen, Soft glow, and Traveling rim across all nine states and the Ended sweep](screenshots/status-pills.gif)
+[Compare the Code lines animation in the Tool and Working colors](screenshots/status-pills.gif)
 
-With **Text scroll** enabled, focused long labels wait one second before scrolling and pause for 2.5 seconds between passes. Inactive list rows stay still. When a tool finishes, its full remaining name scrolls past before the gap and model label enter.
+With **Text scroll** enabled, focused long labels wait one second before scrolling and pause for 2.5 seconds between passes. Inactive list rows stay still. When a tool finishes, its remaining name scrolls past before the next label enters.
 
-[Watch the tool name hand off to the model and reasoning effort](screenshots/subtitle-handoff.gif)
+[Watch five short calls play in order before returning to Thinking](screenshots/subtitle-handoff.gif)
 
 On the front, green means more than 30% headroom, amber means more than 10% to 30%, and red starts at 10% quota remaining or 90% context used. Exhausted quota has an empty meter.
 
-The Desktop relay uses live App Server tool events to show activity such as **Read files**, **Search files**, or **Computer use** inside a Code Mode call. With rollout data alone, the dashboard parses the cell's JavaScript for literal tool calls and shows their names. The labels describe the source, including calls inside branches. For computed names or cells without identifiable calls, the dashboard shows **Code Mode**. [Codex rollout policy](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/rollout/src/policy.rs), [App Server events](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server/src/bespoke_event_handling.rs)
+Overview queues short calls per chat, including those that begin and end between scans. Each label has time to settle. If five different calls finish in one burst, the Bar shows all five in order before returning to Working. A question, approval or chat switch pauses playback. The queue resumes when you return to that running chat and clears when the turn ends.  
+The Desktop relay uses live App Server tool events to show activity such as **Read files**, **Search files**, or **Computer use** inside a Code Mode call. With rollout data alone, the dashboard parses literal tool calls in the cell’s JavaScript and recognizes simple helpers saved with `store` and called with `eval(load(...))`. It never runs the source. The labels describe the source, including calls inside branches. Shell execution and polling share the **Terminal** label. If the companion cannot identify a tool, it skips the wrapper and continues showing the activity heading or **Thinking**. [Codex rollout policy](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/rollout/src/policy.rs), [App Server events](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/app-server/src/bespoke_event_handling.rs)
 
+[Compare Terminal, an activity heading, and Thinking](screenshots/activity.png)  
 ![Tool status with code lines, tool name, and two vertical quota meters](screenshots/overview-working.png)
 
 These are the activity labels you can see on the front display.
 
-![Nine front display states: Idle, Working, Tool, Question, Approval, Ended, Stopped, Error, and Stale](screenshots/states.png)
+![Ten front display states including Steered](screenshots/states.png)
 
 | Label | Meaning |
 | --- | --- |
 | Idle | No active turn has been observed |
 | Working / Tool | A turn is in progress, or Codex is running an observed tool |
+| Steered | You added guidance during a running turn. The cyan status lasts about three seconds and keeps the message text private |
 | Question / Approval | Codex is waiting for input. Answer or decide in Codex |
 | Ended | Codex finished the turn. Check the chat for the result |
 | Stopped / Error | A turn was interrupted or Codex reported an error |
@@ -214,11 +221,13 @@ These are the activity labels you can see on the front display.
 
 ![Approval in red with Open Codex on the front and Respond in Codex on the rear](screenshots/approval.png)
 
+![Steered on a running chat with two completed plan steps](screenshots/steered.png)
 ### Motion and alerts
 
-**Settings → Motion mix → Balanced** lets the pill carry the motion on Overview. The logo holds still and the particle layer pauses while the pill is visible. **All layers** lets the active logo, pill, and particle background play together. **Background** controls the particles separately. Choose **Status pill → Off** for the particle and logo combination shown below. The new pill styles take inspiration from the [BUSY firmware’s original animation sequences](https://github.com/busy-app/busybar-firmware/tree/dev/assets/shared/animations).
+**Settings → Motion mix** defaults to **All layers**. Set **Status pill → Off** and leave **Particles** on for the logo and particle background alone. Use **Logo animation**, **Particles**, **Status pill**, **Status effect**, **Ended sweep**, **Text scroll**, **Meter motion** and **Rolling digits** to adjust the layers independently. Choose **Instant** to skip title effects.  
+**Balanced** pauses the logo and particles while a pill is visible. **Logo only** leaves the active logo animated, and **Still** disables dashboard motion. Both presets preserve your individual choices for when you switch back to All layers. The new pill styles take inspiration from the [BUSY firmware’s original animation sequences](https://github.com/busy-app/busybar-firmware/tree/dev/assets/shared/animations).
 
-![Balanced and All layers during a tool call](screenshots/motion-mix.png)
+![All layers, Balanced, Logo only, Still, particles without a pill, and a still logo during a tool call](screenshots/motion-mix.png)
 
 ![Six front-screen captures showing Standard, Fast, Ultrafast, Question, Approval, and Ended in reading order](screenshots/motion.gif)
 
@@ -226,7 +235,7 @@ Working and Tool use horizontal particles. Standard is blue, Fast is faster and 
 
 The selected chat’s transitions and newly observed questions or approvals in other chats can trigger sound and lights. Both are on by default and can be toggled separately in **Settings → Start**. The firmware controls the blink cadence and the Bar’s volume setting controls playback volume.
 
-[See the five Test cue selections and LED colors](screenshots/alert-cues.png)
+[See the six Test cue selections and LED colors](screenshots/alert-cues.png)
 
 | Event | Light | Sound |
 | --- | --- | --- |
@@ -235,6 +244,7 @@ The selected chat’s transitions and newly observed questions or approvals in o
 | Ended | Green | A three-note rising chime |
 | Error | Pink | A three-note falling chime |
 | Stopped | Orange | Two low, spaced notes |
+| Steered | Cyan | Two short rising notes |
 
 ### Usage
 
@@ -250,9 +260,9 @@ The front shows the selected window, remaining percentage, vertical meter and re
 
 ![Context at 95 percent with the partially lit meter row on the front and exact token counts on the rear](screenshots/context.png)
 
-The meters fill as the selected chat uses its context window. Both screens show the same percentage. The front shows a vertical meter and compact or exact counts. The rear shows exact counts and sample age. Front quota and context meters ease changes in fill and color over four seconds. The top row fills from left to right, giving each meter 42 fill steps. On compaction, the front meter retracts while the dashboard waits for a new sample.
+The meters fill as the selected chat uses its context window. Both screens show the same percentage. The front shows a vertical meter and compact or exact counts. The rear shows exact counts and sample age. Front quota and context meters ease changes in fill and color over four seconds. The top row fills from left to right, giving each meter 42 fill steps. On compaction, the front meter retracts while the dashboard waits for a new sample. The Bar plays full quota resets and context retractions locally at 60 fps. If the animation asset is unavailable, the host updates the meter instead. Turn off **Settings → Meter motion** for instant changes.
 
-[See exact token counts](screenshots/context-exact.png) · [Watch the front meter retract after compaction](screenshots/meters.gif)
+[See exact token counts](screenshots/context-exact.png) · [Watch a quota reset and a context retraction run together](screenshots/meters.gif)
 
 ### Chats
 
@@ -276,16 +286,21 @@ flowchart TD
     Group -->|Back| Return
 ```
 
-The companion browses up to 24 recent local chats, including compressed `.jsonl.zst` rollouts under `sessions`. It reads saved names from Codex’s local state database, session index, or rollout metadata. Desktop project assignments and workspace roots determine grouping. Local CLI chats can group by working folder. Archived chats are stored separately. [Codex Usage Tool local SQLite reader](https://github.com/EDM115/codex-usage-tool/blob/master/src/sqlite.ts)
+The host checks for new or archived chats roughly every half second. It streams each selected JSONL file from the beginning once, then reads appended records from the last complete line. A large tool result does not push an earlier plan out of view. Desktop and CLI sessions under the same `CODEX_HOME` appear together. The active control connection determines which requests can be answered on the Bar. Use **Open Codex** as a cue to respond in the owning client.  
+The companion browses up to 24 recent local chats, including compressed `.jsonl.zst` rollouts under `sessions`. It reads saved names from Codex’s local state database, session index, or rollout metadata. Desktop project assignments and workspace roots determine grouping. When a chat has no project ID, the longest matching saved project root can identify its project. Explicitly projectless chats stay separate. Local CLI chats can group by working folder. Archived chats are stored separately. [Codex Usage Tool local SQLite reader](https://github.com/EDM115/codex-usage-tool/blob/master/src/sqlite.ts)
 
 ### Agents
 
 ![Agents page with three active or waiting agents out of seven, including a nested researcher](screenshots/agents.png)
 
-The front shows the active-to-observed count for the selected chat. Press **Start**, then turn the wheel to browse the vertical agent list. The rear shows each agent’s status and its current tool when reported on the Agents dashboard. Nested agents appear as `parent/child`. Internal Guardian reviews stay out of the delegated agent count. Progress comes from observed lifecycle and tool events. [Codex 0.174.0 rollout event policy](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/rollout/src/policy.rs#L135-L176)
+The front shows how many delegated agents are active or waiting. Press **Start** to browse the list, then **Start** or **OK** to inspect an agent. The parent chat stays selected for Overview and controls. The rear shows the agent’s status, current tool and reported plan progress, or the age of its last activity. Saved names take precedence. Otherwise, `abc_123` becomes **Abc 123** and nested paths appear as **Planner/Researcher**. Internal Guardian reviews stay out of the count. [Codex 0.174.0 rollout event policy](https://github.com/openai/codex/blob/rust-v0.174.0/codex-rs/rollout/src/policy.rs#L135-L176)
 
 ![Agent picker scrolled below the first four rows with the scrollbar visible](screenshots/agents-picker.png)
 
+### Plan
+![Current plan with two completed steps and the third in progress](screenshots/plan.png)  
+When Codex reports a plan, Overview shows the completed count and current step. For example, **Plan 3/4** means three steps are complete and the fourth can still be in progress. Turn the wheel to **Plan** and press **Start** to browse all steps. **+** marks a completed step, **>** the current step, and **-** a pending step. Press **Back** to return to the current step. A new turn clears the previous plan. Progress comes from reported steps, so a turn without a plan shows **No steps yet**.  
+[See the step browser](screenshots/plan-picker.png)
 ### Settings
 
 ![Settings for the selected chat with model, reasoning effort, service tier, approval policy, reviewer, permissions, and mode](screenshots/settings.png)
@@ -321,8 +336,8 @@ The companion combines local history and quota with optional live controls. The 
 flowchart LR
     History["Codex rollouts and local chat metadata"] --> Host["Companion host"]
     Quota["Codex account quota"] --> Host
-    Desktop["Desktop relay · requests and tool events"] <-->|Optional| Host
-    Shared["Shared App Server · requests and settings"] <-->|Optional| Host
+    Desktop["Desktop relay · requests, tools and plans"] <-->|Optional| Host
+    Shared["Shared App Server · requests, plans and settings"] <-->|Optional| Host
     Host <-->|"USB or Wi-Fi · screen output and physical inputs"| Bar["BUSY Bar"]
     Bar -->|"Front WebSocket and rear screen polling"| Preview["Local browser preview"]
 ```

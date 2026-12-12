@@ -3,13 +3,15 @@ import { createConnection } from 'node:net'
 import { isAbsolute, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import WebSocket, { type ClientOptions } from 'ws'
+import { updateHeading, type SummaryState } from './activity-heading.ts'
+import { readPlan, type PlanStep } from './plan.ts'
 import { number, object, string } from './usage.ts'
 
 type RequestId = number | string
 export type CodexRequest = { id: RequestId, method: string, threadId: string, turnId: string, params: Record<string, unknown>, expiresAt: number }
 export type LiveSettings = { model: string, provider?: string, effort?: string, serviceTier?: string | null }
 export type ControlModel = { id: string, label: string, efforts: readonly string[], tiers: readonly { id: string, label: string }[], defaultEffort?: string }
-export type LiveChat = { id: string, settings: LiveSettings, models: readonly ControlModel[], turnId?: string, requests: readonly CodexRequest[] }
+export type LiveChat = { id: string, settings: LiveSettings, models: readonly ControlModel[], turnId?: string, requests: readonly CodexRequest[], heading?: string, plan?: PlanStep[] }
 type SettingsPatch = Partial<Pick<LiveSettings, 'model' | 'effort' | 'serviceTier'>>
 
 const REQUEST_LIFETIME = 5 * 60_000
@@ -137,6 +139,8 @@ type Subscription = {
   turnId?: string | null
   completed: Set<string>
   requests: Map<RequestId, CodexRequest>
+  summary?: SummaryState
+  plan?: PlanStep[]
   updating?: boolean
   interrupting?: string
 }
@@ -175,6 +179,7 @@ export class AppServer {
     const turnId = subscription.turnId ?? undefined
     return {
       id: subscription.id, settings: subscription.settings, models: subscription.models ?? [], turnId,
+      plan: subscription.plan, heading: turnId ? subscription.summary?.heading : undefined,
       requests: [...subscription.requests.values()].filter(request => request.turnId === turnId && request.expiresAt > Date.now()),
     }
   }
@@ -389,8 +394,18 @@ export class AppServer {
           }
           break
         }
+        case 'item/reasoning/summaryTextDelta':
+        case 'item/completed':
+          if (!subscription.turnId || params.turnId !== subscription.turnId || !updateHeading(subscription.summary ??= {}, method, params)) return
+          break
+        case 'turn/plan/updated':
+          if (!subscription.turnId || params.turnId !== subscription.turnId) return
+          subscription.plan = readPlan(params.plan)
+          break
         case 'turn/started':
           if (!turnId || subscription.completed.has(turnId)) return
+          subscription.plan = undefined
+          subscription.summary = undefined
           subscription.turnId = turnId
           for (const [id, request] of subscription.requests) if (request.turnId !== turnId) subscription.requests.delete(id)
           break

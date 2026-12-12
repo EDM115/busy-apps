@@ -18,7 +18,7 @@ const fps = 24
 export function motionFor(status: ChatStatus, tier?: string): Motion | undefined {
   if (status === 'Question') return 'question'
   if (status === 'Approval') return 'approval'
-  if (status !== 'Working' && status !== 'Tool') return
+  if (status !== 'Working' && status !== 'Tool' && status !== 'Steered') return
   const speed = tier?.toLowerCase().replace(/[-_ ]/g, '')
   if (speed === 'ultrafast') return 'ultrafast'
   return speed === 'fast' || speed === 'priority' ? 'fast' : 'normal'
