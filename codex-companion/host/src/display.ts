@@ -6,7 +6,7 @@ import { firstVisibleRow, visibleRows, type ResolveViewport } from './list-viewp
 import { motionFor, motionX } from './motion.ts'
 import { defaultPreferences, pageMenu, type ControlMode, type Preferences } from './preferences.ts'
 import { chatStatus, type Chat, type ChatStatus } from './sessions.ts'
-import { pillPlayback, pillWidth, pillX } from './status-pill.ts'
+import { pillPlayback, pillWidth, pillX, type StatusCue } from './status-pill.ts'
 import type { QuotaSample, QuotaWindow } from './usage.ts'
 
 export const pages = ['Overview', 'Usage', 'Context', 'Chats', 'Agents', 'Settings'] as const
@@ -18,7 +18,7 @@ type MeterReading = 'remaining' | 'used'
 export type MeterAppearance = { value: number, color: string }
 type AnimateMeter = (id: string, identity: string, target: MeterAppearance | undefined, emptyColor: string) => MeterAppearance | undefined
 type BaseElement = { id: string, display: Screen, x: number, y: number, align: 'top_left' | 'top_right', z_index: number, timeout: number }
-export type Element = BaseElement & ({ type: 'text', text: string, color: string, font: TextStyle, width: number, scroll_rate?: number, scroll_start_delay?: number, scroll_repeat_delay?: number } | { type: 'rectangle', width: number, height: number, fill: 'solid', fill_colors: string[], border_width: number } | { type: 'animation', path: string, loop: boolean, section?: string, await_previous_end?: boolean } | { type: 'xpmbitmap', data: string })
+export type Element = BaseElement & ({ type: 'text', text: string, color: string, font: TextStyle, width: number, scroll_rate?: number, scroll_start_delay?: number, scroll_repeat_delay?: number } | { type: 'rectangle', width: number, height: number, fill: 'solid', fill_colors: string[], border_width: number, radius?: number } | { type: 'animation', path: string, loop: boolean, section?: string, await_previous_end?: boolean } | { type: 'xpmbitmap', data: string })
 
 const white = '#FFFFFFFF'
 const gray = '#A0A0A0FF'
@@ -32,7 +32,7 @@ export const statusColors: Record<ChatStatus, string> = {
 }
 const timeout = 10
 const animationTimeout = 60
-const marquee = { scroll_rate: 1080, scroll_start_delay: 750, scroll_repeat_delay: 1000 }
+const marquee = { scroll_rate: 1080, scroll_start_delay: 1000, scroll_repeat_delay: 2500 }
 const compactTokens = new Intl.NumberFormat('en-US', { notation: 'compact', maximumFractionDigits: 0 })
 const resetClock = new Intl.DateTimeFormat('en-GB', { weekday: 'short', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
 const activityDate = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' })
@@ -96,8 +96,8 @@ function monochrome(brightness: number) {
   return '#' + Math.round(brightness / 17).toString(16).repeat(6) + 'FF'
 }
 
-function rect(id: string, display: Screen, x: number, y: number, width: number, height: number, color: string, z_index = 2): Element {
-  return { id, display, x, y, type: 'rectangle', width, height, align: 'top_left', fill: 'solid', fill_colors: [color], border_width: 0, z_index, timeout }
+function rect(id: string, display: Screen, x: number, y: number, width: number, height: number, color: string, z_index = 2, radius = 0): Element {
+  return { id, display, x, y, type: 'rectangle', width, height, align: 'top_left', fill: 'solid', fill_colors: [color], border_width: 0, z_index, timeout, ...(radius && { radius }) }
 }
 
 function meterColor(value: number, reading: MeterReading) {
@@ -160,6 +160,7 @@ export function groupStatus(chat: Chat, now: number): ChatStatus {
 
 export type Dashboard = {
   page: Page
+  overviewDetail?: Preferences['overview']
   focus?: boolean
   selected?: Chat
   chatPicker?: ChatPicker
@@ -169,7 +170,7 @@ export type Dashboard = {
   logo?: { path: string, width: number, height: number, still: boolean }
   motion?: string
   pill?: string
-  sweep?: boolean
+  statusCue?: StatusCue
   preferences?: Preferences
   menuIndex?: number
   menuEdit?: { value: string, previous: boolean, next: boolean }
@@ -199,6 +200,10 @@ export function render(view: Dashboard, animateMeter?: AnimateMeter, resolveView
   const selectedWindow = windows[view.quotaOffset] ?? windows[0]
   const elements = [rect('front.bg', 'front', 0, 0, 72, 16, black, 0), rect('back.bg', 'back', 0, 0, 160, 80, black, 0)]
   const respond = needsAttention(status)
+  const native = preferences.menuStyle === 'Native'
+  const menuOpen = view.menuIndex !== undefined
+  const pickerLength = page === 'Usage' ? windows.length : page === 'Chats' ? view.chatPicker?.rows.length : page === 'Agents' ? chat?.agents?.length : 0
+  const nativeList = native && !view.control && (menuOpen || view.focus && Boolean(pickerLength))
   const normalPage = !view.control && view.menuIndex === undefined && !respond
   // Firmware restarts marquees and players when their elements are resent
   function label(...args: Parameters<typeof text>) {
@@ -207,25 +212,29 @@ export function render(view: Dashboard, animateMeter?: AnimateMeter, resolveView
   }
   const active = isRunning(status)
   const animatedTimeout = normalPage ? animationTimeout : timeout
-  const motion = !view.control && view.menuIndex === undefined && !view.focus && preferences.motion && view.motion && motionFor(status, chat?.tier)
+  const pillActive = page === 'Overview' && !view.control && !menuOpen && view.pill && preferences.statusPill !== 'Off'
+  const balanced = preferences.motionMix === 'Balanced' && pillActive
+  const motion = !view.control && !menuOpen && !view.focus && !balanced && preferences.motion && view.motion && motionFor(status, chat?.tier)
   if (motion && view.motion) {
     elements.push({ id: 'front.motion', display: 'front', x: motionX, y: 0, align: 'top_left', type: 'animation', path: view.motion, section: motion, loop: true, timeout: animatedTimeout, z_index: 1 })
   }
   const logo = view.logo
-  if (logo && (active || logo.still)) {
+  const loopLogo = active && !balanced
+  if (!nativeList && logo && (loopLogo || logo.still)) {
     elements.push({
       // The firmware pauses a completed section's player, so resuming needs a fresh widget
-      id: active ? 'front.logo' : 'front.logo.idle', display: 'front', x: Math.floor((16 - logo.width) / 2), y: Math.floor((16 - logo.height) / 2),
-      type: 'animation', path: logo.path, loop: active, section: active ? undefined : 'idle', await_previous_end: active,
+      id: loopLogo ? 'front.logo' : 'front.logo.idle', display: 'front', x: Math.floor((16 - logo.width) / 2), y: Math.floor((16 - logo.height) / 2),
+      type: 'animation', path: logo.path, loop: loopLogo, section: loopLogo ? undefined : 'idle', await_previous_end: loopLogo,
       align: 'top_left', z_index: 4, timeout: animatedTimeout,
     })
-  } else {
+  } else if (!nativeList) {
     elements.push({ id: 'front.logo.still', display: 'front', x: 0, y: 0, align: 'top_left', type: 'xpmbitmap', data: stillCodex, timeout, z_index: 4 })
   }
   function front(title: string, detail: string, value?: string, color = white, width = 53, detailColor = white, centered = false, fixedDetail?: 'age' | 'prompt' | 'fixed') {
     const x = 17
     const valueWidth = width < 53 ? 18 : 23
-    const titleX = centered ? pillX + Math.max(2, Math.round((pillWidth - smallWidth(title)) / 2)) : x
+    const showCode = centered && (preferences.statusPill === 'By status' && status === 'Tool' || preferences.statusPill === 'Code lines' && (active || respond))
+    const titleX = centered ? pillX + Math.max(2, Math.round(((showCode ? 30 : pillWidth) - smallWidth(title)) / 2)) : x
     const titleWidth = centered ? pillX + pillWidth - titleX - 1 : value ? width - valueWidth - 1 : width
     label('front.title', 'front', titleX, 0, title, titleWidth, 'small', color, 'top_left', 4)
     if (value) {
@@ -251,7 +260,6 @@ export function render(view: Dashboard, animateMeter?: AnimateMeter, resolveView
     return true
   }
 
-  const menuOpen = view.menuIndex !== undefined
   const picker = view.focus ? view.chatPicker?.title ?? pickerTitles[page] : undefined
   const title = view.control ? `Codex > ${view.control.title}` : menuOpen ? `Codex > ${page}` : picker ? `${page} > ${picker}` : page === 'Overview' ? 'Codex' : page
   label('back.title', 'back', 4, 3, title, menuOpen || picker || view.control ? 142 : 110, 'bold', white, 'top_left', 5)
@@ -259,43 +267,78 @@ export function render(view: Dashboard, animateMeter?: AnimateMeter, resolveView
   function line(index: number, value: string, color = white) {
     label(`back.line.${index}`, 'back', 4, 22 + index * 10, value, 142, 'small', color, 'top_left', index === visibleRows ? 5 : 3)
   }
-  function choiceRow(index: number, y: number, name: string, distance: number, value?: string, editing?: Dashboard['menuEdit'], clipInactive = false) {
+  function choiceRow(index: number, y: number, name: string, distance: number, value?: string, editing?: Dashboard['menuEdit']) {
     const selected = distance === 0
     const edit = selected ? editing : undefined
-    const valueWidth = value === undefined ? 0 : Math.min(78, Math.max(26, value.length * 5 + (edit ? 14 : 6)))
+    const valueWidth = value === undefined ? 0 : Math.min(78, Math.max(26, smallWidth(displayText(value)) + (edit ? 16 : 7)))
     const focused = selected && !edit
     const prominence = editing ? selected ? 153 : distance === 1 ? 102 : 68 : distance === 1 ? 187 : 119
     const visible = Math.min(1, Math.max(0, (y + 8 - 21) / 8), Math.max(0, (64 - y) / 8))
-    if (focused) elements.push(rect('back.focus', 'back', 4, y - 1, 140, 9, rowFocus))
-    if (edit) elements.push(rect('back.edit', 'back', 144 - valueWidth, y - 1, valueWidth, 9, rowFocus))
+    if (focused) elements.push(rect('back.focus', 'back', 4, y - 1, 140, 9, native ? white : rowFocus, 2, native ? 3 : 0))
+    if (edit) elements.push(rect('back.edit', 'back', 144 - valueWidth, y - 1, valueWidth, 9, native ? white : rowFocus, 2, native ? 3 : 0))
     const row = [`back.list.row.${index}`, 'back', 7, y, name, 136 - valueWidth, 'small', focused ? black : monochrome(prominence * visible)] satisfies Parameters<typeof label>
-    if (clipInactive && !focused) elements.push(text(...row))
+    if (!focused) elements.push(text(...row))
     else label(...row)
-    if (value !== undefined) label(`back.list.value.${index}`, 'back', edit ? 137 : 140, y, value, valueWidth - (edit ? 14 : 5), 'small', focused || edit ? black : monochrome((prominence - 17) * visible), 'top_right')
+    if (value !== undefined) {
+      const field = [`back.list.value.${index}`, 'back', edit ? 137 : 140, y, value, valueWidth - (edit ? 14 : 5), 'small', selected ? black : monochrome((prominence - 17) * visible), 'top_right'] satisfies Parameters<typeof label>
+      if (selected) label(...field)
+      else elements.push(text(...field))
+    }
     if (edit) {
       label('back.edit.previous', 'back', 146 - valueWidth, y, '<', 5, 'small', edit.previous ? black : '#777777FF')
       label('back.edit.next', 'back', 139, y, '>', 5, 'small', edit.next ? black : '#777777FF')
     }
   }
 
-  function list(key: string, selected: number, length: number, drawRow: (index: number, y: number, distance: number) => void) {
-    const viewport = resolveViewport?.(key, selected, length) ?? { first: firstVisibleRow(selected, length), thumb: 0 }
+  function list(key: string, selected: number, length: number, rowAt: (index: number) => { name: string, frontName?: string, value?: string }) {
+    const viewport = resolveViewport?.(key, selected, length, preferences.menuStyle) ?? { first: firstVisibleRow(selected, length), thumb: 1 }
     const { first, thumb } = viewport
+    if (nativeList) {
+      for (let index = Math.max(0, selected - 1); index <= Math.min(length - 1, selected + 1); index++) {
+        const { name, frontName, value } = rowAt(index)
+        const focused = index === selected
+        const edit = focused && view.menuEdit
+        const y = 4 + (index - selected) * 8
+        const available = edit ? 52 : 62
+        const reserved = Math.min(available - 34, smallWidth(displayText(frontName ?? name)))
+        const valueWidth = value ? Math.min(available - reserved, smallWidth(displayText(value)) + 1) : 0
+        const valueX = (edit ? 65 : 70) - valueWidth
+        const nameWidth = available - valueWidth
+        const nameColor = !focused ? '#252525FF' : edit ? '#666666FF' : white
+        const valueColor = !focused ? '#252525FF' : edit ? white : '#666666FF'
+        if (focused) elements.push(text('front.cursor', 'front', 0, y, '>', 4, 'small', edit ? dim : white))
+        const nameArgs = [`front.list.row.${index}`, 'front', 5, y, frontName ?? name, nameWidth, 'small', nameColor] satisfies Parameters<typeof label>
+        if (focused && !edit) label(...nameArgs)
+        else elements.push(text(...nameArgs))
+        if (value) {
+          const valueArgs = [`front.list.value.${index}`, 'front', valueX + valueWidth, y, value, valueWidth, 'small', valueColor, 'top_right'] satisfies Parameters<typeof label>
+          if (edit) label(...valueArgs)
+          else elements.push(text(...valueArgs))
+        }
+        if (edit) {
+          elements.push(text('front.edit.previous', 'front', valueX - 5, y, '<', 4, 'small', edit.previous ? white : dim))
+          elements.push(text('front.edit.next', 'front', 66, y, '>', 4, 'small', edit.next ? white : dim))
+        }
+      }
+    }
     for (let index = Math.floor(first); index < Math.min(length, Math.ceil(first + visibleRows)); index++) {
-      drawRow(index, Math.round(22 + (index - first) * 10), Math.abs(selected - index))
+      const { name, value } = rowAt(index)
+      choiceRow(index, Math.round(22 + (index - first) * 10), name, Math.abs(selected - index), value, view.menuEdit)
     }
     if (!Number.isInteger(first)) {
       elements.push(rect('back.list.clip.top', 'back', 4, 12, 140, 9, black, 4))
       elements.push(rect('back.list.clip.bottom', 'back', 4, 64, 140, 8, black, 4))
     }
-    if (length > visibleRows) {
-      const progress = first / (length - visibleRows)
-      const screens = key === 'picker:Usage' ? [['back', 145, 21, 40]] as const : [['back', 145, 21, 40], ['front', 71, 1, 14]] as const
-      for (const [screen, x, y, size] of screens) {
-        const height = Math.max(screen === 'front' ? 2 : 4, Math.floor(size * visibleRows / length))
-        elements.push(rect(`${screen}.scroll.track`, screen, x, y, 1, size, dim))
-        elements.push(rect(`${screen}.scroll.thumb`, screen, x, y + Math.round((size - height) * progress), 1, height, monochrome(119 + 119 * thumb), 3))
-      }
+    if (native && thumb === 0) return
+    for (const screen of ['front', 'back'] as const) {
+      const front = screen === 'front'
+      const rows = front && native ? 1 : visibleRows
+      if (length <= rows || front && !native && key === 'picker:Usage') continue
+      const progress = (rows === 1 ? selected : first) / (length - rows)
+      const [x, y, size] = front ? [71, 1, 14] : [145, 21, 40]
+      const height = Math.max(front ? 2 : 4, Math.floor(size * rows / length))
+      elements.push(rect(`${screen}.scroll.track`, screen, x, y, 1, size, native ? monochrome(51 * thumb) : dim))
+      elements.push(rect(`${screen}.scroll.thumb`, screen, x, y + Math.round((size - height) * progress), 1, height, monochrome(native ? 255 * thumb : 119 + 119 * thumb), 3))
     }
   }
   if (view.control) {
@@ -328,11 +371,10 @@ export function render(view: Dashboard, animateMeter?: AnimateMeter, resolveView
     const edit = view.menuEdit
     const value = selected.value ?? values[selected.action]
     const detail = edit ? [edit.previous ? '<' : '', edit.value, edit.next ? '>' : ''].filter(Boolean).join(' ') : value ?? 'Start: select'
-    front(selected.label, detail, undefined, white, 53, edit ? accent : white)
-    list(`menu:${page}`, index, items.length, (row, y, distance) => {
+    if (!nativeList) front(selected.label, detail, undefined, white, 53, edit ? accent : white)
+    list(`menu:${page}`, index, items.length, row => {
       const item = items[row]
-      const value = (distance === 0 ? edit?.value : undefined) ?? item.value ?? values[item.action]
-      choiceRow(row, y, item.label, distance, value, edit)
+      return { name: item.label, frontName: item.frontLabel, value: (row === index ? edit?.value : undefined) ?? item.value ?? values[item.action] }
     })
     line(4, edit ? 'Start: save / Back: cancel' : 'Start: select / Back: exit', gray)
     return elements
@@ -360,26 +402,36 @@ export function render(view: Dashboard, animateMeter?: AnimateMeter, resolveView
       if (windows.length < 2 && used !== undefined) usage.push(`Ctx ${used}%`)
       const activity = active ? tool || model || 'Turn in progress' : chat ? age(chat.activityAt, now) : 'No local chats'
       const requestHint = view.liveRequests ? 'Start: view' : 'Open Codex'
-      const detail = respond ? requestHint : preferences.overview === 'Model' ? model || 'No model' : preferences.overview === 'Usage' ? usage.join(' / ') || 'No quota yet' : activity
+      const agents = chat?.agents ?? []
+      const activeAgents = agents.filter(agent => isRunning(chatStatus(agent, now))).length
+      const details: Record<Preferences['overview'], string> = {
+        Activity: activity,
+        Model: model || 'No model',
+        Usage: usage.join(' / ') || 'No quota yet',
+        Context: used === undefined ? 'No context' : `Context ${used}%`,
+        Agents: `Agents ${activeAgents}/${agents.length}`,
+        Chat: chat ? chatLabel(chat) : 'No local chats',
+      }
+      const detailMode = view.overviewDetail ?? preferences.overview
+      const detail = respond ? requestHint : details[detailMode]
       const first = windows[0] && frontMeter('front.first', 62, `quota:${windows[0].id}`, windows[0].remaining)
       const second = windows[1] ? frontMeter('front.second', 67, `quota:${windows[1].id}`, windows[1].remaining)
         : chat && frontMeter('front.second', 67, `context:${chat.id}`, used, 'used')
-      const pill = view.pill && pillPlayback(preferences.statusPill, status, preferences.endedSweep && status === 'Ended' && view.sweep === true)
+      const pill = view.pill && pillPlayback(preferences.statusPill, status, view.statusCue)
       if (pill && view.pill) {
-        elements.push({ id: `front.pill.${pill.section}`, display: 'front', x: pillX, y: 0, type: 'animation', path: view.pill, ...pill, align: 'top_left', z_index: 2, timeout: pill.section === 'sweep' ? timeout : animatedTimeout })
+        elements.push({ id: `front.pill.${pill.section}`, display: 'front', x: pillX, y: 0, type: 'animation', path: view.pill, ...pill, align: 'top_left', z_index: 2, timeout: view.statusCue ? timeout : animatedTimeout })
       }
       const centered = Boolean(pill && preferences.statusPill !== 'Off')
-      const fixedDetail = respond ? 'prompt' : preferences.overview === 'Activity' && !active ? status === 'Ended' ? 'age' : 'fixed' : undefined
-      front(status, detail.replaceAll(' / ', '·'), undefined, centered ? white : statusColors[status], first || second ? 44 : 53, white, centered, fixedDetail)
+      const fixedDetail = respond ? 'prompt' : detailMode === 'Activity' && !active && chat?.activityAt ? status === 'Ended' ? 'age' : 'fixed' : undefined
+      front(status, detailMode === 'Usage' ? detail.replaceAll(' / ', '·') : detail, undefined, centered ? white : statusColors[status], first || second ? 44 : 53, white, centered, fixedDetail)
       line(0, chat ? chatLabel(chat) : 'No local chats yet')
       if (chat) {
         line(1, tool && status !== 'Stale' ? `${status} / ${tool}` : chat.title ? `${status} / ${chat.project}` : status)
         if (chat.model) line(2, [chat.model, chat.effort].filter(Boolean).join(' / '), gray)
-        const agents = chat.agents ?? []
-        line(3, agents.length ? `Agents ${agents.filter(agent => isRunning(chatStatus(agent, now))).length}/${agents.length}` : `Activity ${age(chat.activityAt, now)}`, gray)
+        line(3, agents.length ? `Agents ${activeAgents}/${agents.length}` : `Activity ${age(chat.activityAt, now)}`, gray)
       }
       if (respond) line(4, view.liveRequests ? 'Start: requests' : 'Respond in Codex', gray)
-      else line(4, view.controlsOnline === false ? 'Reconnecting controls' : 'Wheel: pages / Start: menu', gray)
+      else line(4, view.controlsOnline === false ? 'Reconnecting controls' : preferences.startAction === 'Cycle details' ? 'Start: details / OK: menu' : 'Wheel: pages / Start: menu', gray)
       break
     }
     case 'Usage': {
@@ -390,13 +442,15 @@ export function render(view: Dashboard, animateMeter?: AnimateMeter, resolveView
         break
       }
       const reset = (preferences.reset === 'Time left' ? resetCountdown(selectedWindow, now) : resetTime(selectedWindow)) ?? 'No reset time'
-      front(quotaLabel(selectedWindow), view.focus ? `> ${reset}` : reset, `${Math.floor(selectedWindow.remaining)}%`, view.focus ? accent : white, 48, view.focus ? accent : white)
-      frontMeter('front.meter', 67, `quota:${selectedWindow.id}`, selectedWindow.remaining)
+      if (!nativeList) {
+        front(quotaLabel(selectedWindow), view.focus ? `> ${reset}` : reset, `${Math.floor(selectedWindow.remaining)}%`, view.focus ? accent : white, 48, view.focus ? accent : white)
+        frontMeter('front.meter', 67, `quota:${selectedWindow.id}`, selectedWindow.remaining)
+      }
       if (view.focus) {
         const index = windows.indexOf(selectedWindow)
-        list('picker:Usage', index, windows.length, (offset, y, distance) => {
+        list('picker:Usage', index, windows.length, offset => {
           const row = windows[offset]
-          choiceRow(offset, y, row.label, distance, `${Math.floor(row.remaining)}%`)
+          return { name: row.label, value: `${Math.floor(row.remaining)}%` }
         })
         line(4, 'Start: choose / Back: cancel', gray)
         break
@@ -434,11 +488,11 @@ export function render(view: Dashboard, animateMeter?: AnimateMeter, resolveView
       const picker = view.chatPicker
       if (picker) {
         const row = picker.rows[picker.index]
-        front(page, row ? `> ${row.label}` : 'Nothing here yet', row ? `${picker.index + 1}/${picker.rows.length}` : undefined, accent, 53, accent)
-        list(picker.key, picker.index, picker.rows.length, (index, y, distance) => {
+        if (!nativeList) front(page, row ? `> ${row.label}` : 'Nothing here yet', row ? `${picker.index + 1}/${picker.rows.length}` : undefined, accent, 53, accent)
+        list(picker.key, picker.index, picker.rows.length, index => {
           const item = picker.rows[index]
           const status = item.chat ? statuses[view.chats.indexOf(item.chat)] : undefined
-          choiceRow(index, y, item.label, distance, status ?? item.count?.toString(), undefined, true)
+          return { name: item.label, value: status ?? item.count?.toString() }
         })
         if (!row) line(0, 'No chats in this group', gray)
         line(4, 'Start: choose / Back: previous', gray)
@@ -466,17 +520,17 @@ export function render(view: Dashboard, animateMeter?: AnimateMeter, resolveView
       const index = Math.min(Math.max(0, view.agentIndex ?? 0), Math.max(agents.length - 1, 0))
       const agent = agents[index]
       const inProgress = agents.filter(item => { const status = chatStatus(item, now); return isRunning(status) || needsAttention(status) }).length
-      front(page, agent ? `${view.focus ? '> ' : ''}${agent.name}` : 'No agents seen', `${inProgress}/${agents.length}`, view.focus ? accent : white, 53, view.focus ? accent : white)
+      if (!nativeList) front(page, agent ? `${view.focus ? '> ' : ''}${agent.name}` : 'No agents seen', `${inProgress}/${agents.length}`, view.focus ? accent : white, 53, view.focus ? accent : white)
       if (view.focus && agent) {
-        list('picker:Agents', index, agents.length, (row, y, distance) => {
-          choiceRow(row, y, agents[row].name, distance, chatStatus(agents[row], now), undefined, true)
-        })
+        list('picker:Agents', index, agents.length, row => ({ name: agents[row].name, value: chatStatus(agents[row], now) }))
       } else {
         const start = firstVisibleRow(index, agents.length)
         agents.slice(start, start + visibleRows).forEach((item, row) => {
           const selected = row + start === index
           const status = chatStatus(item, now)
-          line(row, `${selected ? '> ' : ''}${item.name} / ${status}${item.step && isRunning(status) ? ` / ${item.step}` : ''}`, selected ? white : gray)
+          const description = `${item.name} / ${status}${item.step && isRunning(status) ? ` / ${item.step}` : ''}`
+          if (selected) line(row, `> ${description}`)
+          else elements.push(text(`back.line.${row}`, 'back', 4, 22 + row * 10, description, 142, 'small', gray))
         })
       }
       if (!agent) line(0, chat ? 'No delegated agents observed' : 'Select a chat first', gray)

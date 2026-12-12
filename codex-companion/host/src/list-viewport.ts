@@ -1,11 +1,11 @@
+import type { Preferences } from './preferences.ts'
+
 export const visibleRows = 4
 const moveMs = 180
-const fadeAfterMs = 600
-const fadeMs = 300
 const frameMs = 60
 
 type Viewport = { first: number, thumb: number }
-export type ResolveViewport = (key: string, selected: number, length: number) => Viewport
+export type ResolveViewport = (key: string, selected: number, length: number, style: Preferences['menuStyle']) => Viewport
 type List = { first: number, from: number, selected: number, movedAt: number, scrollAt: number }
 
 export function firstVisibleRow(selected: number, length: number, previous = selected - 2) {
@@ -30,7 +30,10 @@ export function createListViewport() {
   function update<T>(now: number, draw: (resolve: ResolveViewport) => T) {
     let activeList: string | undefined
     let nextAt = Infinity
-    const result = draw((key, selected, length) => {
+    const result = draw((key, selected, length, style) => {
+      const native = style === 'Native'
+      const fadeAfterMs = native ? 2000 : 600
+      const fadeMs = native ? 350 : 300
       activeList = key
       let state = lists.get(key)
       const top = firstVisibleRow(selected, length, state?.first)
@@ -42,20 +45,21 @@ export function createListViewport() {
         state.selected = selected
         if (state.first !== top) {
           // Keep the new highlight inside the four-row viewport even after several detents
-          const current = position(state, now)
+          const current = native ? top : position(state, now)
           state.from = Math.max(0, Math.min(top + .3, Math.max(top - .3, current), length - visibleRows))
           state.first = top
           state.scrollAt = now
         }
       }
 
-      const first = position(state, now)
+      const first = native ? state.first : position(state, now)
       if (first !== state.first) nextAt = Math.min(nextAt, now + frameMs, state.scrollAt + moveMs)
       const faded = now - state.movedAt - fadeAfterMs
-      if (length > visibleRows && faded < fadeMs) {
+      if (length > (native ? 1 : visibleRows) && faded < fadeMs) {
         nextAt = Math.min(nextAt, faded < 0 ? state.movedAt + fadeAfterMs : Math.min(now + frameMs, state.movedAt + fadeAfterMs + fadeMs))
       }
-      return { first, thumb: 1 - Math.max(0, Math.min(1, faded / fadeMs)) }
+      const remaining = 1 - Math.max(0, Math.min(1, faded / fadeMs))
+      return { first, thumb: native ? remaining ** 2 : remaining }
     })
     active = activeList
     return { result, nextAt }

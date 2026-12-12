@@ -18,9 +18,9 @@ import { readLogoInfo } from './logo.ts'
 import { createMeterTransition } from './meter-transition.ts'
 import { motionAnimation } from './motion.ts'
 import { showPermission } from './permission.ts'
-import { defaultPreferences, isPreference, pageMenu, preferenceChoices, readPreferences, writePreferences } from './preferences.ts'
-import { createSessionScanner, type Chat, type ChatStatus } from './sessions.ts'
-import { createEndedSweep, statusPillAnimation, type StatusPill } from './status-pill.ts'
+import { defaultPreferences, isPreference, nextOverviewDetail, pageMenu, preferenceChoices, readPreferences, writePreferences } from './preferences.ts'
+import { chatStatus, createSessionScanner, type Chat, type ChatStatus } from './sessions.ts'
+import { createStatusCue, statusPillAnimation, type StatusPill } from './status-pill.ts'
 import type { QuotaSample } from './usage.ts'
 
 const localLogo = new URL('../assets/logo.anim', import.meta.url)
@@ -112,6 +112,7 @@ async function main() {
     let selectedId: string | undefined
     let agentIndex = 0
     let pageIndex = 0
+    let overviewDetail: Dashboard['overviewDetail']
     let focus = false
     let quotaCandidate = 0
     let agentCandidate = 0
@@ -145,7 +146,7 @@ async function main() {
     let controlRequest: Promise<void> | undefined
     const frontTransition = createFrontTransition()
     const chatPicker = createChatPicker()
-    const endedSweep = createEndedSweep()
+    const statusCue = createStatusCue()
     const listViewport = createListViewport()
     const meterTransition = createMeterTransition()
     const canDraw = () => mode === undefined || mode === 3
@@ -179,6 +180,7 @@ async function main() {
     function selectChat(id?: string) {
       if (id === selectedId) return
       selectedId = id
+      overviewDetail = undefined
       agentIndex = 0
       agentCandidate = 0
       controlStep = undefined
@@ -230,6 +232,7 @@ async function main() {
           labels: choices.map(choice => choice.label), index: choices.findIndex(choice => choice.selected), direct,
           confirm: choice => {
             preferences = choices[choice].preferences
+            if (action === 'overview' || action === 'startAction') overviewDetail = undefined
             if (action === 'sound') soundOverride = undefined
             const snapshot = preferences
             preferenceWrite = preferenceWrite.then(() => writePreferences(preferencePath, snapshot)).catch(error => console.error(`BUSY settings were not saved: ${error.message}`))
@@ -264,6 +267,7 @@ async function main() {
       if (event.type === 'mode') {
         if (mode === event.position) return
         mode = event.position
+        overviewDetail = undefined
         focus = false
         chatPicker.reset()
         menuIndex = undefined
@@ -325,11 +329,19 @@ async function main() {
         } else if (focus && page === 'Agents') {
           const length = selectedChat()?.agents?.length ?? 0
           if (length) agentCandidate = moveSelection(agentCandidate, event.delta, length)
-        } else pageIndex = cycle(pageIndex, event.delta, pages.length)
+        } else {
+          overviewDetail = undefined
+          pageIndex = cycle(pageIndex, event.delta, pages.length)
+        }
       } else if (event.type === 'start') {
+        const chat = selectedChat()
         if (focus) finishPicker(page, true)
         else if (page === 'Overview' && canControl() && control?.get(selectedId)?.requests.some(request => request.expiresAt > Date.now())) openControl('requests')
-        else if (!(page === 'Chats' || page === 'Agents' || page === 'Usage') || !openPicker(page)) {
+        else if (page === 'Overview' && preferences.startAction === 'Cycle details' && chat && !needsAttention(chatStatus(chat, Date.now()))) {
+          const current = overviewDetail ?? preferences.overview
+          const showingModel = current === 'Activity' && chatStatus(chat, Date.now()) === 'Working' && !chat.step && !desktopControl?.activeTool
+          overviewDetail = nextOverviewDetail(showingModel ? 'Model' : current)
+        } else if (!(page === 'Chats' || page === 'Agents' || page === 'Usage') || !openPicker(page)) {
           menuIndex = 0
           if (page === 'Context') activateMenu(page, menuIndex, true)
         }
@@ -338,7 +350,7 @@ async function main() {
         else menuIndex = 0
       } else if (event.key === 'back') {
         if (focus) finishPicker(page, false)
-        else pageIndex = 0
+        else { overviewDetail = undefined; pageIndex = 0 }
       }
       wake()
     }
@@ -352,11 +364,12 @@ async function main() {
       controlStep = undefined
       controlParents.length = 0
       menuIndex = undefined
+      overviewDetail = undefined
       localChoice = undefined
       focus = false
       chatPicker.reset()
       listViewport.reset()
-      endedSweep.reset()
+      statusCue.reset()
       if (online) {
         mode = undefined
         if (control) transportRequest = bar.controlTransport(values['wifi-control'] === true).then(value => {
@@ -477,7 +490,7 @@ async function main() {
               : localChoice ? { value: localChoice.labels[localChoice.index], previous: localChoice.index > 0, next: localChoice.index < localChoice.labels.length - 1 } : undefined
             const ordered = visibleChats()
             const view: Dashboard = {
-              page, focus, selected, chatPicker: focus && page === 'Chats' ? chatPicker.view(ordered) : undefined, chats: ordered,
+              page, focus, selected, overviewDetail, chatPicker: focus && page === 'Chats' ? chatPicker.view(ordered) : undefined, chats: ordered,
               quota: snapshot, quotaOffset: focus && page === 'Usage' ? quotaCandidate : quotaOffset, logo, motion, preferences: settings,
               pill: wantedPill !== undefined && pill?.style === wantedPill ? pill.path : undefined,
               menuIndex: focus ? undefined : menuIndex, menuEdit, agentIndex: focus && page === 'Agents' ? agentCandidate : agentIndex,
@@ -487,14 +500,14 @@ async function main() {
             const paintAt = Date.now()
             const status = dashboardStatus(view)
             const passive = !focus && menuIndex === undefined && !step
-            const animationScope = passive ? `${page}:${selected?.id ?? ''}` : undefined
-            const sweepUntil = endedSweep.update(selected?.id, status, paintAt, Boolean(settings.endedSweep && view.pill && passive && page === 'Overview' && !waitingForBar))
-            view.sweep = sweepUntil !== undefined
+            const animationScope = passive ? `${page}:${selected?.id ?? ''}:${overviewDetail ?? ''}` : undefined
+            const cue = statusCue.update(selected?.id, status, paintAt, Boolean(view.pill && passive && page === 'Overview' && !waitingForBar), settings)
+            view.statusCue = cue?.section
             const list = listViewport.update(paintAt, resolve => meterTransition.update(view, paintAt, resolve))
             const meters = list.result
             const animated = frontTransition.update(meters.elements, animationScope, paintAt, page === 'Overview' ? settings.statusEffect : null, statusColors[status])
             let elements = animated.elements
-            nextTransition = Math.min(meters.nextAt, animated.nextAt, list.nextAt, sweepUntil ?? Infinity)
+            nextTransition = Math.min(meters.nextAt, animated.nextAt, list.nextAt, cue?.until ?? Infinity)
             if (submission) {
               const { step: confirmed, receivedAt } = submission
               submission = undefined
@@ -542,7 +555,7 @@ async function main() {
                 if (wantedPill !== undefined) pillRetry = { style: wantedPill, at: now + 30_000 }
                 console.error(`BUSY cannot display the animations: ${(error as Error).message}`)
                 frontTransition.reset()
-                endedSweep.reset()
+                statusCue.reset()
                 meterTransition.reset()
                 elements = render({ ...view, logo: undefined, motion: undefined, pill: undefined })
                 waitingForBar = !await bar.draw(elements, drawOptions)
@@ -561,7 +574,7 @@ async function main() {
           } else {
             await bar.clear()
             frontTransition.reset()
-            endedSweep.reset()
+            statusCue.reset()
             listViewport.reset()
             meterTransition.reset()
             lastFrame = ''
@@ -574,7 +587,7 @@ async function main() {
           lastError = message
           waitingForBar = true
           frontTransition.reset()
-          endedSweep.reset()
+          statusCue.reset()
           meterTransition.reset()
           drawnStep = undefined
           hold = undefined

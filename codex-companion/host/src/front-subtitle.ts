@@ -51,11 +51,15 @@ function position(subtitle: Subtitle, now: number): { runs: Run[], speed: number
   const speed = label.scroll_rate / 60_000
   const startsAt = since + (label.scroll_start_delay ?? 0)
   const cycle = width + gap
-  const offset = (Math.max(0, now - startsAt) * speed) % cycle
+  const travel = cycle / speed
+  const elapsed = Math.max(0, now - startsAt) % (travel + (label.scroll_repeat_delay ?? 0))
+  const resting = elapsed >= travel
+  const offset = resting ? 0 : elapsed * speed
+  const resumeAt = resting ? now + travel + (label.scroll_repeat_delay ?? 0) - elapsed : startsAt
   return {
     runs: [run(label, -offset), run(label, cycle - offset)],
-    speed: now >= startsAt ? speed : 0,
-    nextAt: now < startsAt ? startsAt : now + frameMs,
+    speed: now >= resumeAt ? speed : 0,
+    nextAt: now < resumeAt ? resumeAt : now + frameMs,
     moving: true,
   }
 }

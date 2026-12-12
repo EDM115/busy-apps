@@ -3,7 +3,7 @@ import { createFrontAge } from './front-age.ts'
 import { createFrontSubtitle, smallWidth, withOpacity, type FrontLabel } from './front-subtitle.ts'
 import type { Preferences } from './preferences.ts'
 
-type Effect = Preferences['statusEffect']
+type Effect = Exclude<Preferences['statusEffect'], 'Instant'>
 type Change = { from: FrontLabel, started: number }
 const timings: Record<Effect, { duration: number, frames: number }> = {
   Scramble: { duration: 1000, frames: 6 },
@@ -51,7 +51,8 @@ export function createFrontTransition() {
     age.reset()
   }
 
-  function update(elements: Element[], activeScope: string | undefined, now: number, effect: Effect | null = 'Scramble', tint?: string): { elements: Element[], nextAt: number } {
+  function update(elements: Element[], activeScope: string | undefined, now: number, choice: Preferences['statusEffect'] | null = 'Scramble', tint?: string): { elements: Element[], nextAt: number } {
+    const effect = choice === 'Instant' ? null : choice
     if (scope !== activeScope || previousEffect !== effect) reset()
     scope = activeScope
     previousEffect = effect

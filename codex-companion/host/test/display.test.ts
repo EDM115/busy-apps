@@ -7,9 +7,9 @@ import { smallWidth } from '../src/front-subtitle.ts'
 import { createFrontTransition } from '../src/front-transition.ts'
 import { createListViewport } from '../src/list-viewport.ts'
 import { createMeterTransition } from '../src/meter-transition.ts'
-import { defaultPreferences, preferenceChoices } from '../src/preferences.ts'
+import { defaultPreferences, nextOverviewDetail, pageMenu, preferenceChoices } from '../src/preferences.ts'
 import type { Chat } from '../src/sessions.ts'
-import { createEndedSweep, statusPillAnimation } from '../src/status-pill.ts'
+import { createStatusCue, statusPillAnimation } from '../src/status-pill.ts'
 
 const now = Date.now()
 const logo = { path: 'codex-logo.anim', width: 16, height: 16, still: true }
@@ -52,7 +52,7 @@ test('the front shows details for each page and marks active selections', () => 
     ['Settings', 'Settings', 'high', 'gpt-5.5'],
   ] as const
   for (const [page, title, value, detail] of expected) {
-    const elements = render({ page, selected, chats: [selected], quota, quotaOffset: 1, focus: true, now })
+    const elements = render({ page, selected, chats: [selected], quota, quotaOffset: 1, focus: true, now, preferences: { ...defaultPreferences, menuStyle: 'Classic' } })
     const front = new Map(elements.flatMap(element => element.display === 'front' && element.type === 'text' ? [[element.id, element.text] as const] : []))
     assert.equal(front.get('front.title'), title)
     assert.equal(front.get('front.value'), value)
@@ -115,7 +115,7 @@ test('long details use native scrolling and a Start menu fits both displays', ()
   assert(detail?.type === 'text' && detail.scroll_rate === 1080)
   assert.equal(detail.text, selected.project)
   const menu = render({ ...view, menuIndex: 1 })
-  assert(menu.some(item => item.type === 'text' && item.display === 'front' && item.text === 'Chat order'))
+  assert(menu.some(item => item.type === 'text' && item.display === 'front' && item.text === 'Order'))
   assert(menu.some(item => item.type === 'text' && item.id === 'back.title' && item.text === 'Codex > Chats'))
   const rowFocus = menu.find(item => item.id === 'back.focus')
   assert(rowFocus?.type === 'rectangle')
@@ -136,12 +136,12 @@ test('long details use native scrolling and a Start menu fits both displays', ()
   assert(!menu.some(item => item.id === 'front.value' && item.type === 'text' && item.text === '1/1'))
 })
 
-test('long pickers keep their visible rows anchored and move the scrollbar with the viewport', () => {
+test('classic pickers keep their visible rows anchored and move the scrollbar with the viewport', () => {
   const chats = Array.from({ length: 10 }, (_, index) => ({ ...current, id: `chat-${index}`, title: `Chat ${index}` }))
   const rows = chats.map(chat => ({ id: chat.id, label: chat.title, chat }))
   const viewport = createListViewport()
   const paint = (index: number, time: number) => viewport.update(time, resolve =>
-    render({ page: 'Chats', focus: true, selected: chats[0], chatPicker: { key: 'picker:Chats:chats:fixture', title: 'Fixture', rows, index }, chats, quotaOffset: 0, now }, undefined, resolve)
+    render({ page: 'Chats', focus: true, selected: chats[0], chatPicker: { key: 'picker:Chats:chats:fixture', title: 'Fixture', rows, index }, chats, quotaOffset: 0, now, preferences: { ...defaultPreferences, menuStyle: 'Classic' } }, undefined, resolve)
   )
   const find = (frame: ReturnType<typeof paint>, id: string) => frame.result.find(element => element.id === id)
   const entry = paint(0, 0)
@@ -167,6 +167,64 @@ test('long pickers keep their visible rows anchored and move the scrollbar with 
   assert(find(idle, 'front.scroll.thumb'))
 })
 
+test('native lists snap, exchange name and value emphasis, and fade both scrollbars completely', () => {
+  const viewport = createListViewport()
+  const index = pageMenu('Settings', defaultPreferences).findIndex(item => item.action === 'statusPill')
+  const paint = (index: number, time: number, edit = false) => viewport.update(time, resolve =>
+    render({ page: 'Settings', selected: current, chats: [current], quotaOffset: 0, menuIndex: index, now,
+      menuEdit: edit ? { value: 'Edge lights', previous: true, next: true } : undefined }, undefined, resolve)
+  )
+  const row = (frame: ReturnType<typeof paint>, id: string) => frame.result.find(element => element.id === id)
+  const label = (frame: ReturnType<typeof paint>, id: string) => {
+    const item = row(frame, id)
+    assert(item?.type === 'text')
+    return item
+  }
+  paint(0, 0)
+  const browse = paint(index, 100)
+  assert.equal(browse.nextAt, 2100)
+  assert(!row(browse, 'back.list.clip.top'))
+  const focus = row(browse, 'back.focus')
+  assert(focus?.type === 'rectangle' && focus.radius)
+  const edit = paint(index, 200, true)
+  const name = `front.list.row.${index}`
+  const value = `front.list.value.${index}`
+  assert.equal(label(browse, name).y, 4)
+  assert.equal(label(browse, name).color, '#FFFFFFFF')
+  assert.equal(label(browse, value).color, '#666666FF')
+  assert.equal(label(edit, name).color, '#666666FF')
+  assert.equal(label(edit, value).color, '#FFFFFFFF')
+  assert.equal(label(edit, value).scroll_start_delay, 1000)
+  assert.equal(label(edit, `front.list.row.${index - 1}`).scroll_rate, undefined)
+  assert.equal(label(edit, `back.list.row.${index - 1}`).scroll_rate, undefined)
+  assert(row(edit, 'front.edit.next'))
+  const fading = paint(index, 2300)
+  const idle = paint(index, 2450)
+  for (const screen of ['front', 'back']) {
+    assert.notDeepEqual(row(browse, screen + '.scroll.thumb'), row(fading, screen + '.scroll.thumb'))
+    assert(!row(idle, screen + '.scroll.track'))
+    assert(!row(idle, screen + '.scroll.thumb'))
+  }
+  assert.equal(idle.nextAt, Infinity)
+  assert(row(paint(index + 1, 2600), 'front.scroll.thumb'))
+})
+
+test('cycling front details keeps the same rear dashboard and gives requests priority', () => {
+  const selected = { ...current, title: 'Design review', status: 'Tool' as const, model: 'gpt-6.2-sol', step: 'Read files', context: { used: 100, capacity: 200, at: now } }
+  const base = { page: 'Overview', selected, chats: [selected], now, quotaOffset: 0 } as const
+  const rear = render(base).filter(element => element.display === 'back')
+  let detail = defaultPreferences.overview
+  for (const expected of ['Read files', '6.2-sol', 'Ctx 50%', 'Context 50%', 'Agents 0/0', 'Design review']) {
+    const frame = render({ ...base, overviewDetail: detail })
+    assert.deepEqual(frame.filter(element => element.display === 'back'), rear)
+    assert(frame.some(element => element.type === 'text' && element.id === 'front.detail' && element.text === expected))
+    const pending = render({ ...base, overviewDetail: detail, liveAttention: 'Question', liveRequests: 1 })
+    assert(pending.some(element => element.id === 'front.prompt' && element.type === 'text' && element.text === 'Start: view'))
+    detail = nextOverviewDetail(detail)
+  }
+  assert.equal(detail, defaultPreferences.overview)
+})
+
 test('motion follows the reported tier and clears on completion or when disabled', () => {
   const view = { page: 'Overview', chats: [current], quotaOffset: 0, motion: 'particles.anim', now } as const
   for (const [status, tier, expected] of [
@@ -180,7 +238,7 @@ test('motion follows the reported tier and clears on completion or when disabled
   assert(!render({ ...view, selected: current, preferences: { ...defaultPreferences, motion: false } }).some(item => item.id === 'front.motion'))
 })
 
-test('Overview defaults to Scramble and supports all four status effects', () => {
+test('Overview defaults to Scramble and supports four animations and instant changes', () => {
   const animation = createFrontTransition()
   const frame = (selected: Chat) => render({ page: 'Overview', chats: [selected], selected, quotaOffset: 0, now })
   const at = (elements: ReturnType<typeof render>, id: string) => {
@@ -201,8 +259,10 @@ test('Overview defaults to Scramble and supports all four status effects', () =>
   assert.equal(resting.nextAt, Infinity)
 
   const choices = preferenceChoices(defaultPreferences, 'statusEffect')
-  assert.deepEqual(choices.map(choice => choice.label), ['Scramble', 'Color sweep', 'Soft settle', 'Pixel reveal'])
+  assert.deepEqual(choices.map(choice => choice.label), ['Scramble', 'Color sweep', 'Soft settle', 'Pixel reveal', 'Instant'])
   assert(choices[0].selected)
+  animation.update(frame(working), current.id, 0, 'Instant')
+  assert.deepEqual(animation.update(frame(sameDetail), current.id, 100, 'Instant').elements, frame(sameDetail))
   for (const effect of ['Color sweep', 'Soft settle', 'Pixel reveal'] as const) {
     animation.reset()
     animation.update(frame(working), current.id, 0, effect)
@@ -290,44 +350,60 @@ test('Ended rolls changing digits within half a second and shows old chat dates 
   assert(!initial.elements.some(element => element.id === 'front.age.digits'))
 })
 
-test('all three status pills are separate from the text effect and the one-shot green sweep', () => {
+test('status pills are separate from the text effect and the one-shot green sweep', () => {
   const choices = preferenceChoices({ ...defaultPreferences, statusEffect: 'Color sweep' }, 'statusPill')
-  assert.deepEqual(choices.map(choice => choice.label), ['Off', 'Flowing sheen', 'Soft glow', 'Traveling rim'])
-  assert(choices[0].selected)
+  assert.deepEqual(choices.map(choice => choice.label), ['Off', 'By status', 'Waves', 'Edge lights', 'Code lines', 'Flowing sheen', 'Soft glow', 'Traveling rim'])
+  assert(choices[1].selected)
   assert(choices.every(choice => choice.preferences.statusEffect === 'Color sweep'))
   const find = (elements: ReturnType<typeof render>) => elements.find(element => element.id.startsWith('front.pill'))
   const view = { page: 'Overview', chats: [current], selected: current, quotaOffset: 0, now, pill: 'status.anim' } as const
-  assert.equal(find(render(view)), undefined)
+  assert.equal(find(render({ ...view, preferences: choices[0].preferences })), undefined)
   for (const { preferences } of choices.slice(1)) {
     const working = find(render({ ...view, preferences }))
     assert(working?.type === 'animation' && working.section === 'working' && working.loop)
     const done = { ...view, selected: { ...current, status: 'Ended' as const }, preferences }
     const steady = find(render(done))
     assert(steady?.type === 'animation' && steady.section === 'ended' && !steady.loop)
-    const finish = find(render({ ...done, sweep: true, preferences: { ...preferences, endedSweep: true } }))
+    const finish = find(render({ ...done, statusCue: 'sweep', preferences: { ...preferences, endedSweep: true } }))
     assert(finish?.type === 'animation' && finish.section === 'sweep' && !finish.loop)
     const encoded = statusPillAnimation(preferences.statusPill)
     assert.equal(encoded[11], 2)
+    assert.equal(encoded[16], 60)
     assert(encoded.includes(Buffer.from('working\0')) && encoded.includes(Buffer.from('sweep\0')))
   }
-  const finishAlone = render({ ...view, selected: { ...current, status: 'Ended' }, sweep: true, preferences: { ...defaultPreferences, endedSweep: true } })
+  const finishAlone = render({ ...view, selected: { ...current, status: 'Ended' }, statusCue: 'sweep', preferences: { ...defaultPreferences, statusPill: 'Off', endedSweep: true } })
   const accent = find(finishAlone)
   assert(accent?.type === 'animation' && accent.section === 'sweep' && !accent.loop)
   assert.equal(finishAlone.find(element => element.id === 'front.title')?.x, 17)
 })
 
-test('completion sweeps play once for the current visible chat and never on its first appearance', () => {
-  const tracker = createEndedSweep()
-  assert.equal(tracker.update('first', 'Ended', 0, true), undefined)
-  assert.equal(tracker.update('first', 'Working', 100, true), undefined)
-  const finish = tracker.update('first', 'Ended', 200, true)
-  assert(finish && finish > 200)
-  assert.equal(tracker.update('first', 'Ended', 500, true), finish)
-  assert.equal(tracker.update('first', 'Ended', finish, true), undefined)
-  assert.equal(tracker.update('other', 'Ended', 1400, true), undefined)
-  tracker.update('other', 'Working', 1500, true)
-  assert.equal(tracker.update('other', 'Ended', 1700, false), undefined)
-  assert.equal(tracker.update('other', 'Ended', 1800, true), undefined)
+test('Balanced lets the pill take over while All layers keeps the particles and active logo', () => {
+  const base = { page: 'Overview', chats: [current], selected: current, quotaOffset: 0, now, pill: 'status.anim', motion: 'motion.anim', logo } as const
+  const animations = (elements: ReturnType<typeof render>) => elements.filter(item => item.type === 'animation').map(item => item.id)
+  assert.deepEqual(animations(render(base)), ['front.logo.idle', 'front.pill.working'])
+  assert.deepEqual(animations(render({ ...base, preferences: { ...defaultPreferences, motionMix: 'All layers' } })), ['front.motion', 'front.logo', 'front.pill.working'])
+  assert.deepEqual(animations(render({ ...base, preferences: { ...defaultPreferences, statusPill: 'Off' } })), ['front.motion', 'front.logo'])
+  assert.deepEqual(animations(render({ ...base, pill: undefined })), ['front.motion', 'front.logo'])
+})
+
+test('one-shot cues play once for the visible chat and never on its first appearance', () => {
+  const prefs = { ...defaultPreferences, endedSweep: true }
+  for (const [status, section] of [['Ended', 'sweep'], ['Stopped', 'brake'], ['Error', 'warning']] as const) {
+    const tracker = createStatusCue()
+    assert.equal(tracker.update('first', status, 0, true, prefs), undefined)
+    assert.equal(tracker.update('first', 'Working', 100, true, prefs), undefined)
+    const finish = tracker.update('first', status, 200, true, prefs)
+    assert(finish && finish.section === section && finish.until > 200)
+    assert.equal(tracker.update('first', status, 500, true, prefs), finish)
+    assert.equal(tracker.update('first', status, finish.until, true, prefs), undefined)
+    assert.equal(tracker.update('other', status, 1400, true, prefs), undefined)
+    tracker.update('other', 'Working', 1500, true, prefs)
+    assert.equal(tracker.update('other', status, 1700, false, prefs), undefined)
+    assert.equal(tracker.update('other', status, 1800, true, prefs), undefined)
+    const disabled = { ...defaultPreferences, statusPill: 'Off' as const }
+    tracker.update('other', 'Working', 1900, true, disabled)
+    assert.equal(tracker.update('other', status, 2000, true, disabled), undefined)
+  }
 })
 
 test('front meters retract on compaction and animate quota resets without delaying numeric readings', () => {
